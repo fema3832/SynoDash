@@ -1,0 +1,26 @@
+# Rust build kimenet
+/target/
+
+# Rust formázó/hibakereső melléktermékek
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock: binárisnál (ez az app) érdemes verziókezelni, ezért NINCS itt kizárva
+
+# Szerkesztők / IDE-k
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# Operációs rendszer
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Helyi konfig és titkok (a program a %APPDATA%-ba ment, de biztos, ami biztos)
+config.json
+.env
+*.pem
+*.key

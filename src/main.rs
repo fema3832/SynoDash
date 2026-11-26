@@ -1,0 +1,4581 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// ───────────────────────── Language (Hungarian / English) ─────────────────────────
+
+/// Current UI language: `false` = Hungarian (default), `true` = English
+static LANG_EN: AtomicBool = AtomicBool::new(false);
+
+fn is_en() -> bool {
+    LANG_EN.load(Ordering::Relaxed)
+}
+
+fn set_lang_en(en: bool) {
+    LANG_EN.store(en, Ordering::Relaxed);
+}
+
+/// Picks the Hungarian or the English text depending on the current language
+macro_rules! tr {
+    ($hu:expr, $en:expr) => {
+        (if is_en() { $en } else { $hu })
+    };
+}
+
+/// Like `format!`, with a separate Hungarian and English format string (same arguments)
+macro_rules! trf {
+    ($hu:literal, $en:literal $(, $($rest:tt)*)?) => {
+        if is_en() { format!($en $(, $($rest)*)?) } else { format!($hu $(, $($rest)*)?) }
+    };
+}
+
+// ───────────────────────── Configuration ─────────────────────────
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+struct Config {
+    host: String,
+    user: String,
+    insecure: bool,
+    /// Address of the file share (SMB) used to open folders; empty means the NAS address
+    smb_host: String,
+    /// Dark theme
+    dark: bool,
+    /// UI language: "en" for English, anything else (or empty) is Hungarian
+    lang: String,
+    /// Remember the password (Windows Credential Manager) and sign in automatically
+    remember: bool,
+    /// Synology "device token": with 2-step sign-in it saves entering a code every time
+    did: String,
+    /// SSH port for maintenance (empty: 22)
+    ssh_port: String,
+    /// Fingerprint of the NAS's SSH key (saved on first connection, verified afterwards)
+    ssh_fp: String,
+}
+
+fn config_path() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    base.join("syno-dl").join("config.json")
+}
+
+fn load_config() -> Config {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_config(cfg: &Config) {
+    let p = config_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(p, s);
+    }
+}
+
+// ───────────────────────── Password storage ─────────────────────────
+// On Windows in the Credential Manager, not in config.json.
+
+#[cfg(windows)]
+mod secret {
+    fn entry(key: &str) -> Option<keyring::Entry> {
+        keyring::Entry::new("syno-dl", key).ok()
+    }
+    pub fn load(key: &str) -> Option<String> {
+        entry(key)?.get_password().ok()
+    }
+    pub fn save(key: &str, pw: &str) {
+        if let Some(e) = entry(key) {
+            let _ = e.set_password(pw);
+        }
+    }
+    pub fn delete(key: &str) {
+        if let Some(e) = entry(key) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod secret {
+    pub fn load(_key: &str) -> Option<String> {
+        None
+    }
+    pub fn save(_key: &str, _pw: &str) {}
+    pub fn delete(_key: &str) {}
+}
+
+// ───────────────────────── Synology API ─────────────────────────
+
+#[derive(Clone)]
+struct Creds {
+    base: String,
+    user: String,
+    pass: String,
+    otp: String,
+    did: String,
+    insecure: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Task {
+    id: String,
+    title: String,
+    status: String,
+    size: u64,
+    downloaded: u64,
+    speed_down: u64,
+    speed_up: u64,
+    /// Download destination folder on the NAS (shared folder/subfolder), e.g. "downloads/movies"
+    dest: String,
+    /// Task type in Download Station ("bt", "http", "ftp", …)
+    kind: String,
+}
+
+enum ApiErr {
+    Code(i64),
+    Other(String),
+}
+
+fn describe(e: &ApiErr, auth: bool) -> String {
+    match e {
+        ApiErr::Other(s) => s.clone(),
+        ApiErr::Code(c) => {
+            let txt = if auth {
+                match c {
+                    400 => tr!("Hibás felhasználónév vagy jelszó", "Wrong username or password"),
+                    401 => tr!("A fiók le van tiltva", "The account is disabled"),
+                    402 => tr!("Nincs jogosultság", "Permission denied"),
+                    403 => tr!("2 lépcsős azonosítási kód szükséges", "A 2-step verification code is required"),
+                    404 => tr!("A 2 lépcsős kód hibás", "The 2-step verification code is wrong"),
+                    _ => "",
+                }
+            } else {
+                match c {
+                    400 => tr!("Fájlfeltöltés sikertelen", "File upload failed"),
+                    401 => tr!("Elérted a maximális feladatszámot", "Maximum number of tasks reached"),
+                    402 => tr!("A célmappa nem elérhető (jogosultság)", "The destination folder is not accessible (permissions)"),
+                    403 => tr!("A célmappa nem létezik", "The destination folder does not exist"),
+                    404 => tr!("Érvénytelen feladat-azonosító", "Invalid task ID"),
+                    406 => tr!("Nincs alapértelmezett célmappa beállítva a Download Stationben", "No default destination folder is set in Download Station"),
+                    _ => "",
+                }
+            };
+            let generic = match c {
+                101 => tr!("Érvénytelen paraméter", "Invalid parameter"),
+                102 => tr!("A kért API nem létezik (be van kapcsolva a Download Station?)", "The requested API does not exist (is Download Station enabled?)"),
+                105 => tr!("Nincs jogosultság", "Permission denied"),
+                106 | 119 => tr!("A munkamenet lejárt", "The session has expired"),
+                _ => "",
+            };
+            let t = if !txt.is_empty() { txt } else { generic };
+            if t.is_empty() {
+                trf!("Synology hibakód: {}", "Synology error code: {}", c)
+            } else {
+                trf!("{} (kód: {})", "{} (code: {})", t, c)
+            }
+        }
+    }
+}
+
+fn describe_fs(e: &ApiErr) -> String {
+    match e {
+        ApiErr::Other(s) => s.clone(),
+        ApiErr::Code(c) => {
+            let t = match c {
+                105 => tr!("Nincs File Station jogosultság ehhez a mappához", "No File Station permission for this folder"),
+                106 | 119 => tr!("A munkamenet lejárt", "The session has expired"),
+                400 => tr!("Érvénytelen paraméter", "Invalid parameter"),
+                407 => tr!("A művelet nem engedélyezett", "The operation is not permitted"),
+                408 => tr!("A fájl vagy mappa nem létezik", "The file or folder does not exist"),
+                411 => tr!("Csak olvasható fájlrendszer", "Read-only file system"),
+                418 | 419 => tr!("Érvénytelen fájlnév vagy útvonal", "Invalid file name or path"),
+                421 => tr!("A fájl éppen használatban van", "The file is currently in use"),
+                599 => tr!("A törlési feladat nem található", "The delete task was not found"),
+                _ => "",
+            };
+            if t.is_empty() {
+                trf!("File Station hibakód: {}", "File Station error code: {}", c)
+            } else {
+                trf!("{} (kód: {})", "{} (code: {})", t, c)
+            }
+        }
+    }
+}
+
+fn describe_core(e: &ApiErr) -> String {
+    match e {
+        ApiErr::Other(s) => s.clone(),
+        ApiErr::Code(105) => tr!("Nincs jogosultság (a rendszerinformációkhoz adminisztrátori fiók kell)", "Permission denied (an administrator account is required for system information)").into(),
+        ApiErr::Code(102) => tr!("Ez az API nem érhető el ezen a DSM-verzión", "This API is not available on this DSM version").into(),
+        ApiErr::Code(c) => trf!("Synology hibakód: {}", "Synology error code: {}", c),
+    }
+}
+
+/// Safety check of a file or folder name fragment before deletion
+fn safe_segment(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t != "." && t != ".." && !t.contains('/') && !t.contains('\\') && !t.contains('\0')
+}
+
+fn num(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+#[derive(Clone, Debug, Default)]
+struct VolumeInfo {
+    name: String,
+    status: String,
+    total: u64,
+    used: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DiskInfo {
+    name: String,
+    model: String,
+    temp: Option<i64>,
+    status: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SysInfo {
+    model: String,
+    firmware: String,
+    uptime: String,
+    temp: Option<i64>,
+    ram_mb: Option<u64>,
+    cpu: Option<f32>,
+    mem: Option<f32>,
+    rx: u64,
+    tx: u64,
+    swap: Option<f32>,
+    /// 1, 5 and 15 minute load average
+    load: Option<(f32, f32, f32)>,
+    disk_r: Option<u64>,
+    disk_w: Option<u64>,
+    disk_util: Option<f32>,
+    volumes: Vec<VolumeInfo>,
+    disks: Vec<DiskInfo>,
+    warnings: Vec<String>,
+}
+
+fn fmt_uptime(v: &Value) -> String {
+    if let Some(secs) = v.as_u64() {
+        return fmt_secs_long(secs);
+    }
+    let Some(s) = v.as_str() else { return "–".into() };
+    // "hh:mm:ss" format (the hour count can exceed 24)
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() == 3 {
+        if let (Ok(h), Ok(m), Ok(sec)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
+            return fmt_secs_long(h * 3600 + m * 60 + sec);
+        }
+    }
+    s.to_string()
+}
+
+fn fmt_secs_long(secs: u64) -> String {
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        trf!("{} nap {} ó {} p", "{}d {}h {}m", d, h, m)
+    } else {
+        trf!("{} ó {} p", "{}h {}m", h, m)
+    }
+}
+
+struct Session {
+    http: Client,
+    creds: Creds,
+    sid: String,
+    did: Option<String>,
+}
+
+fn build_http(insecure: bool) -> Result<Client, String> {
+    Client::builder()
+        .danger_accept_invalid_certs(insecure)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn post_json(
+    http: &Client,
+    url: &str,
+    params: &[(&str, String)],
+) -> Result<Value, ApiErr> {
+    let resp = http
+        .post(url)
+        .form(params)
+        .send()
+        .map_err(|e| ApiErr::Other(trf!("Kapcsolódási hiba: {}", "Connection error: {}", e)))?;
+    let body = resp
+        .text()
+        .map_err(|e| ApiErr::Other(trf!("Hiba a válasz olvasásakor: {}", "Error reading the response: {}", e)))?;
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| ApiErr::Other(trf!("Érvénytelen válasz a NAS-tól: {}", "Invalid response from the NAS: {}", e)))?;
+    if v["success"].as_bool().unwrap_or(false) {
+        Ok(v["data"].clone())
+    } else {
+        Err(ApiErr::Code(v["error"]["code"].as_i64().unwrap_or(100)))
+    }
+}
+
+fn do_login(
+    http: &Client,
+    c: &Creds,
+    use_otp: bool,
+) -> Result<(String, Option<String>), ApiErr> {
+    let mut p: Vec<(&str, String)> = vec![
+        ("api", "SYNO.API.Auth".into()),
+        ("version", "6".into()),
+        ("method", "login".into()),
+        ("account", c.user.clone()),
+        ("passwd", c.pass.clone()),
+        ("session", "DownloadStation".into()),
+        ("format", "sid".into()),
+    ];
+    if use_otp && !c.otp.trim().is_empty() {
+        p.push(("otp_code", c.otp.trim().to_string()));
+        p.push(("enable_device_token", "yes".into()));
+        p.push(("device_name", "syno-dl".into()));
+    }
+    if !c.did.is_empty() {
+        p.push(("device_id", c.did.clone()));
+    }
+    let data = post_json(http, &format!("{}/webapi/auth.cgi", c.base), &p)?;
+    let sid = data["sid"]
+        .as_str()
+        .ok_or_else(|| ApiErr::Other(tr!("A NAS nem adott munkamenet-azonosítót", "The NAS did not return a session ID").into()))?
+        .to_string();
+    let did = data["did"].as_str().map(|s| s.to_string());
+    Ok((sid, did))
+}
+
+impl Session {
+    fn login(c: Creds) -> Result<Session, String> {
+        let http = build_http(c.insecure)?;
+        let (sid, did) = do_login(&http, &c, true).map_err(|e| describe(&e, true))?;
+        Ok(Session { http, creds: c, sid, did })
+    }
+
+    fn relogin(&mut self) -> Result<(), ApiErr> {
+        // The OTP can't be reused; use the device token if we have one
+        if let Some(d) = &self.did {
+            self.creds.did = d.clone();
+        }
+        let (sid, _) = do_login(&self.http, &self.creds, false)?;
+        self.sid = sid;
+        Ok(())
+    }
+
+    fn call_once(&self, cgi: &str, mut params: Vec<(&str, String)>) -> Result<Value, ApiErr> {
+        params.push(("_sid", self.sid.clone()));
+        post_json(
+            &self.http,
+            &format!("{}/webapi/{}", self.creds.base, cgi),
+            &params,
+        )
+    }
+
+    /// Call with re-login if one of the given error codes is returned
+    fn call_with(
+        &mut self,
+        cgi: &str,
+        params: Vec<(&str, String)>,
+        desc: fn(&ApiErr) -> String,
+        relogin_on: &[i64],
+    ) -> Result<Value, String> {
+        match self.call_once(cgi, params.clone()) {
+            Err(ApiErr::Code(c)) if relogin_on.contains(&c) => {
+                self.relogin().map_err(|e| describe(&e, true))?;
+                self.call_once(cgi, params).map_err(|e| desc(&e))
+            }
+            Err(e) => Err(desc(&e)),
+            Ok(v) => Ok(v),
+        }
+    }
+
+    fn call(&mut self, cgi: &str, params: Vec<(&str, String)>) -> Result<Value, String> {
+        self.call_with(cgi, params, |e| describe(e, false), &[105, 106, 119])
+    }
+
+    fn list(&mut self) -> Result<Vec<Task>, String> {
+        let data = self.call(
+            "DownloadStation/task.cgi",
+            vec![
+                ("api", "SYNO.DownloadStation.Task".into()),
+                ("version", "1".into()),
+                ("method", "list".into()),
+                ("additional", "detail,transfer".into()),
+            ],
+        )?;
+        let mut out = Vec::new();
+        if let Some(arr) = data["tasks"].as_array() {
+            for t in arr {
+                let tr = &t["additional"]["transfer"];
+                out.push(Task {
+                    id: t["id"].as_str().unwrap_or("").to_string(),
+                    title: t["title"].as_str().unwrap_or("").to_string(),
+                    status: t["status"].as_str().unwrap_or("").to_string(),
+                    kind: t["type"].as_str().unwrap_or("").to_lowercase(),
+                    size: t["size"].as_u64().unwrap_or(0),
+                    downloaded: tr["size_downloaded"].as_u64().unwrap_or(0),
+                    speed_down: tr["speed_download"].as_u64().unwrap_or(0),
+                    speed_up: tr["speed_upload"].as_u64().unwrap_or(0),
+                    dest: t["additional"]["detail"]["destination"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn create(&mut self, uris: &[String], dest: &str) -> Result<(), String> {
+        let mut p: Vec<(&str, String)> = vec![
+            ("api", "SYNO.DownloadStation.Task".into()),
+            ("version", "1".into()),
+            ("method", "create".into()),
+            ("uri", uris.join(",")),
+        ];
+        if !dest.trim().is_empty() {
+            p.push(("destination", dest.trim().to_string()));
+        }
+        self.call("DownloadStation/task.cgi", p).map(|_| ())
+    }
+
+    fn action(&mut self, method: &str, ids: &[String]) -> Result<(), String> {
+        let mut p: Vec<(&str, String)> = vec![
+            ("api", "SYNO.DownloadStation.Task".into()),
+            ("version", "1".into()),
+            ("method", method.into()),
+            ("id", ids.join(",")),
+        ];
+        if method == "delete" {
+            p.push(("force_complete", "false".into()));
+        }
+        self.call("DownloadStation/task.cgi", p).map(|_| ())
+    }
+}
+
+impl Session {
+    /// The task's destination folder and the top-level names of the downloaded files (needed before deletion)
+    fn task_files(&mut self, id: &str) -> Result<(String, Vec<String>), String> {
+        let data = self.call(
+            "DownloadStation/task.cgi",
+            vec![
+                ("api", "SYNO.DownloadStation.Task".into()),
+                ("version", "1".into()),
+                ("method", "getinfo".into()),
+                ("id", id.to_string()),
+                ("additional", "detail,file".into()),
+            ],
+        )?;
+        let t = &data["tasks"][0];
+        let dest = t["additional"]["detail"]["destination"].as_str().unwrap_or("").trim_matches('/').to_string();
+        if dest.is_empty() {
+            return Err(tr!("A feladathoz nem tartozik célmappa, a fájlokat nem tudom megkeresni.", "The task has no destination folder, so the files cannot be located.").into());
+        }
+        if !dest.split('/').all(safe_segment) {
+            return Err(tr!("A célmappa útvonala gyanús, a fájltörlést biztonsági okból megtagadtam.", "The destination folder path looks suspicious; file deletion was refused for safety.").into());
+        }
+        let mut names: Vec<String> = Vec::new();
+        if let Some(files) = t["additional"]["file"].as_array() {
+            for f in files {
+                let first = f["filename"].as_str().unwrap_or("").trim_matches('/').split('/').next().unwrap_or("").to_string();
+                if safe_segment(&first) && !names.contains(&first) {
+                    names.push(first);
+                }
+            }
+        }
+        if names.is_empty() {
+            let title = t["title"].as_str().unwrap_or("").to_string();
+            if safe_segment(&title) {
+                names.push(title);
+            }
+        }
+        if names.is_empty() {
+            return Err(tr!("Nem találtam törölhető fájlt a feladathoz.", "No deletable files were found for the task.").into());
+        }
+        Ok((dest, names))
+    }
+
+    /// Delete files/folders through the File Station API (inside the destination folder)
+    fn delete_files(&mut self, dest: &str, names: &[String]) -> Result<(), String> {
+        let paths: Vec<String> = names.iter().map(|n| format!("/{}/{}", dest, n)).collect();
+        let json = serde_json::to_string(&paths).map_err(|e| e.to_string())?;
+        let fs = |s: &mut Session, params: Vec<(&str, String)>| s.call_with("entry.cgi", params, describe_fs, &[106, 119]);
+        let d = match fs(
+            self,
+            vec![
+                ("api", "SYNO.FileStation.Delete".into()),
+                ("version", "1".into()),
+                ("method", "start".into()),
+                ("path", json),
+                ("recursive", "true".into()),
+            ],
+        ) {
+            Ok(d) => d,
+            // If the file is already gone, there is nothing to delete
+            Err(e) if e.contains("(kód: 408)") || e.contains("(code: 408)") => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let tid = d["taskid"].as_str().ok_or(tr!("A File Station nem adott feladat-azonosítót", "File Station did not return a task ID"))?.to_string();
+        for _ in 0..240 {
+            std::thread::sleep(Duration::from_millis(500));
+            let st = fs(
+                self,
+                vec![
+                    ("api", "SYNO.FileStation.Delete".into()),
+                    ("version", "1".into()),
+                    ("method", "status".into()),
+                    ("taskid", tid.clone()),
+                ],
+            )?;
+            if st["finished"].as_bool().unwrap_or(false) {
+                return Ok(());
+            }
+        }
+        Err(tr!("A törlés túl sokáig tart, a NAS a háttérben folytatja.", "Deletion is taking too long; the NAS will continue in the background.").into())
+    }
+
+    fn delete_tasks(&mut self, ids: &[String], files: bool) -> Result<String, String> {
+        // The file list must be fetched before the task is deleted
+        let mut targets = Vec::new();
+        if files {
+            for id in ids {
+                targets.push(self.task_files(id)?);
+            }
+        }
+        self.action("delete", ids)?;
+        if !files {
+            return Ok(tr!("Feladat törölve (a fájlok megmaradtak).", "Task removed (the files were kept).").into());
+        }
+        for (dest, names) in &targets {
+            self.delete_files(dest, names)
+                .map_err(|e| trf!("A feladat törölve, de a fájlok törlése nem sikerült: {}", "The task was removed, but deleting the files failed: {}", e))?;
+        }
+        Ok(tr!("Feladat és a letöltött fájlok törölve.", "Task and downloaded files deleted.").into())
+    }
+
+    /// NAS status: each part can fail on its own (e.g. non-admin account); we report it but still show the rest
+    fn sysinfo(&mut self) -> SysInfo {
+        let mut out = SysInfo::default();
+        let core = |s: &mut Session, params: Vec<(&str, String)>| s.call_with("entry.cgi", params, describe_core, &[106, 119]);
+
+        match core(
+            self,
+            vec![
+                ("api", "SYNO.Core.System".into()),
+                ("version", "1".into()),
+                ("method", "info".into()),
+            ],
+        ) {
+            Ok(d) => {
+                out.model = d["model"].as_str().unwrap_or("").to_string();
+                out.firmware = d["firmware_ver"].as_str().unwrap_or("").to_string();
+                out.uptime = fmt_uptime(&d["up_time"]);
+                out.temp = d["sys_temp"].as_i64();
+                out.ram_mb = num(&d["ram_size"]);
+            }
+            Err(e) => out.warnings.push(trf!("Rendszerinfó: {}", "System info: {}", e)),
+        }
+
+        match core(
+            self,
+            vec![
+                ("api", "SYNO.Core.System.Utilization".into()),
+                ("version", "1".into()),
+                ("method", "get".into()),
+                ("type", "current".into()),
+            ],
+        ) {
+            Ok(d) => {
+                let c = &d["cpu"];
+                let load = ["user_load", "system_load"].iter().filter_map(|k| num(&c[*k])).sum::<u64>();
+                if c.is_object() {
+                    out.cpu = Some(load.min(100) as f32);
+                }
+                out.mem = num(&d["memory"]["real_usage"]).map(|v| v.min(100) as f32);
+                out.swap = num(&d["memory"]["swap_usage"]).map(|v| v.min(100) as f32);
+                // DSM reports the load average multiplied by 100 (e.g. 47 = 0.47)
+                if let (Some(a), Some(b), Some(c2)) = (num(&c["1min_load"]), num(&c["5min_load"]), num(&c["15min_load"])) {
+                    out.load = Some((a as f32 / 100.0, b as f32 / 100.0, c2 as f32 / 100.0));
+                }
+                let dt = &d["disk"]["total"];
+                if dt.is_object() {
+                    out.disk_r = num(&dt["read_byte"]);
+                    out.disk_w = num(&dt["write_byte"]);
+                    out.disk_util = num(&dt["utilization"]).map(|v| v.min(100) as f32);
+                }
+                if let Some(arr) = d["network"].as_array() {
+                    let row = arr.iter().find(|n| n["device"] == "total").or_else(|| arr.first());
+                    if let Some(n) = row {
+                        out.rx = num(&n["rx"]).unwrap_or(0);
+                        out.tx = num(&n["tx"]).unwrap_or(0);
+                    }
+                }
+            }
+            Err(e) => out.warnings.push(trf!("Terhelés: {}", "Load: {}", e)),
+        }
+
+        match core(
+            self,
+            vec![
+                ("api", "SYNO.Storage.CGI.Storage".into()),
+                ("version", "1".into()),
+                ("method", "load_info".into()),
+            ],
+        ) {
+            Ok(d) => {
+                if let Some(vols) = d["volumes"].as_array() {
+                    for v in vols {
+                        out.volumes.push(VolumeInfo {
+                            name: v["vol_path"].as_str().or(v["id"].as_str()).unwrap_or("").trim_start_matches('/').to_string(),
+                            status: v["status"].as_str().unwrap_or("").to_string(),
+                            total: num(&v["size"]["total"]).unwrap_or(0),
+                            used: num(&v["size"]["used"]).unwrap_or(0),
+                        });
+                    }
+                }
+                if let Some(disks) = d["disks"].as_array() {
+                    for k in disks {
+                        out.disks.push(DiskInfo {
+                            name: k["name"].as_str().or(k["id"].as_str()).unwrap_or("").to_string(),
+                            model: k["model"].as_str().unwrap_or("").trim().to_string(),
+                            temp: k["temp"].as_i64(),
+                            status: k["status"].as_str().unwrap_or("").to_string(),
+                        });
+                    }
+                }
+            }
+            Err(e) => out.warnings.push(trf!("Tárhely: {}", "Storage: {}", e)),
+        }
+        out
+    }
+}
+
+// ───────────────────────── Background thread ─────────────────────────
+
+enum Cmd {
+    Login(Creds),
+    Logout,
+    Refresh,
+    Add { uris: Vec<String>, dest: String },
+    Pause(Vec<String>),
+    Resume(Vec<String>),
+    Delete { ids: Vec<String>, files: bool },
+    SysInfo,
+    Ssh(SshJob),
+}
+
+#[derive(Clone)]
+struct SshJob {
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    /// The key fingerprint saved so far (empty: first connection)
+    fp: String,
+    command: String,
+    sudo: bool,
+    /// Quiet mode: output is not written to the console but returned for processing (Probe)
+    quiet: bool,
+}
+
+enum Event {
+    LoggedIn { did: Option<String> },
+    LoggedOut,
+    Tasks(Vec<Task>),
+    Info(String),
+    Error(String),
+    Sys(SysInfo),
+    SshOut(String),
+    SshDone(Result<i32, String>),
+    SshFingerprint(String),
+    Probe(Result<Probe, String>),
+}
+
+fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
+    let mut session: Option<Session> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Login(c) => match Session::login(c) {
+                Ok(s) => {
+                    let did = s.did.clone();
+                    session = Some(s);
+                    let _ = tx.send(Event::LoggedIn { did });
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Error(e));
+                }
+            },
+            Cmd::Logout => {
+                session = None;
+                let _ = tx.send(Event::LoggedOut);
+            }
+            Cmd::Ssh(job) => {
+                // Runs on a separate thread so the download list keeps updating meanwhile
+                let (tx2, ctx2) = (tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    if job.quiet {
+                        let mut buf = String::new();
+                        let r = run_ssh(&job, &tx2, &ctx2, Some(&mut buf));
+                        let _ = tx2.send(Event::Probe(r.map(|_| parse_probe(&buf))));
+                    } else {
+                        let r = run_ssh(&job, &tx2, &ctx2, None);
+                        let _ = tx2.send(Event::SshDone(r));
+                    }
+                    ctx2.request_repaint();
+                });
+            }
+            other => {
+                let Some(s) = session.as_mut() else {
+                    ctx.request_repaint();
+                    continue;
+                };
+                let is_refresh = matches!(other, Cmd::Refresh | Cmd::SysInfo);
+                let result: Result<Option<Event>, String> = match other {
+                    Cmd::Refresh => s.list().map(|t| Some(Event::Tasks(t))),
+                    Cmd::Add { uris, dest } => s.create(&uris, &dest).map(|_| {
+                        Some(Event::Info(trf!("{} link elküldve a NAS-nak", "{} link(s) sent to the NAS", uris.len())))
+                    }),
+                    Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
+                    Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
+                    Cmd::Delete { ids, files } => s.delete_tasks(&ids, files).map(|m| Some(Event::Info(m))),
+                    Cmd::SysInfo => Ok(Some(Event::Sys(s.sysinfo()))),
+                    _ => Ok(None),
+                };
+                match result {
+                    Ok(Some(ev)) => {
+                        let _ = tx.send(ev);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx.send(Event::Error(e));
+                    }
+                }
+                // Refresh the list after an action (unless the action was a refresh)
+                if !is_refresh {
+                    if let Some(s) = session.as_mut() {
+                        if let Ok(t) = s.list() {
+                            let _ = tx.send(Event::Tasks(t));
+                        }
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+// ───────────────────────── SSH ─────────────────────────
+
+/// Takes the valid UTF-8 part out of the buffer, keeping an incomplete trailing character for the next round
+fn drain_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let v = e.valid_up_to();
+                out.push_str(&String::from_utf8_lossy(&pending[..v]));
+                match e.error_len() {
+                    Some(l) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..v + l);
+                    }
+                    None => {
+                        pending.drain(..v);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sends the output either to the console or (in quiet mode) to the collector
+fn emit(pending: &mut Vec<u8>, cap: &mut Option<&mut String>, tx: &Sender<Event>, ctx: &egui::Context) {
+    let out = drain_utf8(pending);
+    if out.is_empty() {
+        return;
+    }
+    match cap.as_deref_mut() {
+        Some(c) => c.push_str(&out),
+        None => {
+            let _ = tx.send(Event::SshOut(out));
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Runs a command on the NAS over SSH (password authentication); output goes live into the log
+fn run_ssh(job: &SshJob, tx: &Sender<Event>, ctx: &egui::Context, mut cap: Option<&mut String>) -> Result<i32, String> {
+    use ssh2::{ExtendedData, HashType, Session as Ssh};
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let addr = (job.host.as_str(), job.port)
+        .to_socket_addrs()
+        .map_err(|e| trf!("Érvénytelen SSH-cím: {}", "Invalid SSH address: {}", e))?
+        .next()
+        .ok_or(tr!("Nem sikerült feloldani az SSH-címet", "Could not resolve the SSH address"))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| trf!("SSH kapcsolódási hiba ({}:{}): {}\nEllenőrizd, hogy az SSH be van-e kapcsolva a DSM-ben (Vezérlőpult → Terminál és SNMP), és hogy a port egyezik-e (Beállítások).", "SSH connection error ({}:{}): {}\nCheck that SSH is enabled in DSM (Control Panel → Terminal & SNMP) and that the port matches (Settings).", job.host, job.port, e))?;
+    let mut sess = Ssh::new().map_err(|e| e.to_string())?;
+    sess.set_tcp_stream(tcp);
+    sess.handshake().map_err(|e| trf!("SSH egyeztetési hiba: {}", "SSH handshake error: {}", e))?;
+
+    // Host key verification: saved on first use, must match afterwards
+    let fp: String = sess
+        .host_key_hash(HashType::Sha256)
+        .map(|h| h.iter().map(|b| format!("{:02x}", b)).collect())
+        .ok_or(tr!("A NAS nem küldött SSH gazdakulcsot", "The NAS did not send an SSH host key"))?;
+    if job.fp.is_empty() {
+        let _ = tx.send(Event::SshFingerprint(fp.clone()));
+        if cap.is_none() {
+            let _ = tx.send(Event::SshOut(trf!("(Új SSH gazdakulcs elmentve, SHA-256: {})\n", "(New SSH host key saved, SHA-256: {})\n", fp)));
+        }
+    } else if job.fp != fp {
+        return Err(tr!("A NAS SSH-kulcsa megváltozott az elmentetthez képest! Ha ez nem várt, ne folytasd (a mentett kulcsot a config.json \"ssh_fp\" mezőjének törlésével lehet újratanítani).", "The NAS's SSH key has changed compared to the saved one! If this is unexpected, do not continue (to trust the new key, delete the \"ssh_fp\" field in config.json).").into());
+    }
+
+    sess.userauth_password(&job.user, &job.pass)
+        .map_err(|e| trf!("SSH bejelentkezés sikertelen (be van kapcsolva az SSH, és adminisztrátor a fiók?): {}", "SSH login failed (is SSH enabled and is the account an administrator?): {}", e))?;
+
+    let mut ch = sess.channel_session().map_err(|e| e.to_string())?;
+    ch.handle_extended_data(ExtendedData::Merge).map_err(|e| e.to_string())?;
+    let cmd = if job.sudo {
+        format!("sudo -S -p '' {}", job.command)
+    } else {
+        job.command.clone()
+    };
+    ch.exec(&cmd).map_err(|e| trf!("A parancs indítása nem sikerült: {}", "Failed to start the command: {}", e))?;
+    if job.sudo {
+        // The password is passed via stdin, so it doesn't show up in the NAS process list
+        let _ = ch.write_all(format!("{}\n", job.pass).as_bytes());
+        let _ = ch.flush();
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match ch.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                emit(&mut pending, &mut cap, tx, ctx);
+            }
+            Err(e) => {
+                return Err(trf!(
+                    "A kapcsolat megszakadt: {} (DSM-frissítésnél ez normális lehet: a NAS újraindul)", "Connection lost: {} (this can be normal during a DSM update: the NAS restarts)",
+                    e
+                ));
+            }
+        }
+    }
+    emit(&mut pending, &mut cap, tx, ctx);
+    let _ = ch.wait_close();
+    ch.exit_status().map_err(|e| e.to_string())
+}
+
+// ───────────────────────── Containers and S.M.A.R.T. (over SSH) ─────────────────────────
+
+/// Docker Compose project data (from the container labels) – needed for updating
+#[derive(Clone, Debug, Default)]
+struct Compose {
+    project: String,
+    service: String,
+    workdir: String,
+    files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ContainerInfo {
+    id: String,
+    name: String,
+    image: String,
+    status: String,
+    ports: String,
+    running: bool,
+    health: String,
+    // docker stats, as text (as Docker reports it)
+    cpu: String,
+    mem: String,
+    mem_limit: String,
+    mem_pct: String,
+    pids: String,
+    // numeric values for the charts
+    has_stats: bool,
+    cpu_pct: f32,
+    mem_pct_f: f32,
+    mem_b: f64,
+    rx_b: f64,
+    tx_b: f64,
+    br_b: f64,
+    bw_b: f64,
+    // rates (from the difference of two samples)
+    rx_rate: Option<f64>,
+    tx_rate: Option<f64>,
+    br_rate: Option<f64>,
+    bw_rate: Option<f64>,
+    compose: Option<Compose>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SmartDisk {
+    dev: String,
+    model: String,
+    capacity: String,
+    kind: String,
+    health: String,
+    power_on: Option<u64>,
+    cycles: Option<u64>,
+    temp: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Probe {
+    containers: Vec<ContainerInfo>,
+    smart: Vec<SmartDisk>,
+    notes: Vec<String>,
+    /// Which sections appeared in the output (Docker often runs, S.M.A.R.T. rarely)
+    has_docker: bool,
+    has_smart: bool,
+}
+
+/// Common prefix of the shell commands (contains no apostrophe, because it ends up inside `sh -c '…'`)
+const SH_PATH: &str = "export PATH=$PATH:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin:/usr/syno/bin:/usr/syno/sbin; ";
+const PROBE_DOCKER: &str = "echo \"##PS\"; docker ps -a --format \"{{json .}}\" 2>&1; echo \"##STATS\"; docker stats --no-stream --format \"{{json .}}\" 2>&1; ";
+const PROBE_SMART: &str = "echo \"##SMART\"; for d in /dev/sd? /dev/nvme?n?; do [ -e \"$d\" ] || continue; echo \"##DEV $d\"; case \"$d\" in /dev/nvme*) o=\"\";; *) o=\"-d sat\";; esac; smartctl -i -H -A $o \"$d\" 2>&1; done";
+
+fn probe_script(docker: bool, smart: bool) -> String {
+    format!("{}{}{}", SH_PATH, if docker { PROBE_DOCKER } else { "" }, if smart { PROBE_SMART } else { "" })
+}
+
+fn digits_of(v: &str) -> Option<u64> {
+    let d: String = v.trim().chars().filter(|c| *c != ',').take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok()
+}
+
+/// "101.9MiB", "1.5kB", "2GB" → bytes
+fn parse_size(s: &str) -> f64 {
+    let s = s.trim();
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (n, u) = s.split_at(split);
+    let v: f64 = n.parse().unwrap_or(0.0);
+    let mult = match u.trim().to_ascii_lowercase().as_str() {
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        "pb" => 1e15,
+        "kib" => 1024.0,
+        "mib" => 1_048_576.0,
+        "gib" => 1_073_741_824.0,
+        "tib" => 1_099_511_627_776.0,
+        _ => 1.0,
+    };
+    v * mult
+}
+
+fn parse_pct(s: &str) -> f32 {
+    s.trim().trim_end_matches('%').trim().parse().unwrap_or(0.0)
+}
+
+/// "a / b" → (a, b)
+fn split_pair(s: &str) -> (String, String) {
+    let mut it = s.splitn(2, " / ");
+    (
+        it.next().unwrap_or("").trim().to_string(),
+        it.next().unwrap_or("").trim().to_string(),
+    )
+}
+
+/// Splits Docker's "k1=v1,k2=v2" label list (values may contain commas too)
+fn parse_labels(s: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut last: Option<String> = None;
+    for part in s.split(',') {
+        match part.split_once('=') {
+            Some((k, v)) if !k.is_empty() && !k.contains(' ') && !k.contains('/') => {
+                out.insert(k.to_string(), v.to_string());
+                last = Some(k.to_string());
+            }
+            _ => {
+                if let Some(k) = &last {
+                    if let Some(v) = out.get_mut(k) {
+                        v.push(',');
+                        v.push_str(part);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_smart(dev: &str, text: &str) -> Option<SmartDisk> {
+    let mut d = SmartDisk {
+        dev: dev.to_string(),
+        kind: if dev.contains("nvme") { "NVME".into() } else { "SAT".into() },
+        ..Default::default()
+    };
+    for l in text.lines() {
+        let l = l.trim();
+        if let Some(v) = l
+            .strip_prefix("Device Model:")
+            .or_else(|| l.strip_prefix("Model Number:"))
+            .or_else(|| l.strip_prefix("Product:"))
+        {
+            if d.model.is_empty() {
+                d.model = v.trim().to_string();
+            }
+        }
+        if l.starts_with("User Capacity:") || l.starts_with("Total NVM Capacity:") {
+            if let (Some(a), Some(b)) = (l.find('['), l.find(']')) {
+                if b > a {
+                    d.capacity = l[a + 1..b].to_string();
+                }
+            }
+        }
+        if l.contains("overall-health self-assessment test result:") || l.starts_with("SMART Health Status:") {
+            d.health = l.rsplit(':').next().unwrap_or("").trim().to_string();
+        }
+        // ATA attribute table: ID NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW
+        let tok: Vec<&str> = l.split_whitespace().collect();
+        if tok.len() >= 10 && tok[0].parse::<u32>().is_ok() {
+            let raw = digits_of(tok[9]);
+            match tok[1] {
+                "Power_On_Hours" => d.power_on = raw,
+                "Power_Cycle_Count" => d.cycles = raw,
+                "Temperature_Celsius" => d.temp = raw.map(|v| v as i64),
+                "Airflow_Temperature_Cel" if d.temp.is_none() => d.temp = raw.map(|v| v as i64),
+                _ => {}
+            }
+        }
+        // NVMe
+        if let Some(v) = l.strip_prefix("Power On Hours:") {
+            d.power_on = digits_of(v);
+        }
+        if let Some(v) = l.strip_prefix("Power Cycles:") {
+            d.cycles = digits_of(v);
+        }
+        if let Some(v) = l.strip_prefix("Temperature:") {
+            d.temp = digits_of(v).map(|v| v as i64);
+        }
+    }
+    if d.model.is_empty() && d.health.is_empty() {
+        None
+    } else {
+        Some(d)
+    }
+}
+
+fn parse_probe(raw: &str) -> Probe {
+    let mut out = Probe::default();
+    let mut sec = "";
+    let mut ps: Vec<Value> = Vec::new();
+    let mut stats: Vec<Value> = Vec::new();
+    let mut smart_txt: Vec<(String, String)> = Vec::new();
+    for line in raw.lines() {
+        if let Some(r) = line.strip_prefix("##DEV ") {
+            smart_txt.push((r.trim().to_string(), String::new()));
+            sec = "smart";
+            continue;
+        }
+        match line.trim() {
+            "##PS" => {
+                sec = "ps";
+                out.has_docker = true;
+                continue;
+            }
+            "##STATS" => {
+                sec = "stats";
+                continue;
+            }
+            "##SMART" => {
+                sec = "smart";
+                out.has_smart = true;
+                continue;
+            }
+            _ => {}
+        }
+        match sec {
+            "ps" | "stats" => {
+                let t = line.trim();
+                if t.starts_with('{') {
+                    if let Ok(v) = serde_json::from_str::<Value>(t) {
+                        if sec == "ps" { ps.push(v) } else { stats.push(v) }
+                    }
+                } else if !t.is_empty() {
+                    let n = format!("Docker: {}", t);
+                    if !out.notes.contains(&n) {
+                        out.notes.push(n);
+                    }
+                }
+            }
+            "smart" => {
+                if let Some(last) = smart_txt.last_mut() {
+                    last.1.push_str(line);
+                    last.1.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    for v in &ps {
+        let name = v["Names"].as_str().unwrap_or("").to_string();
+        let status = v["Status"].as_str().unwrap_or("").to_string();
+        let health = if status.contains("(unhealthy)") {
+            "unhealthy"
+        } else if status.contains("(healthy)") {
+            "healthy"
+        } else if status.contains("health: starting") {
+            "starting"
+        } else {
+            ""
+        };
+        let st = stats.iter().find(|x| x["Name"].as_str() == Some(name.as_str()));
+        let g = |k: &str| st.and_then(|x| x[k].as_str()).unwrap_or("").to_string();
+        let (mem, mem_limit) = split_pair(&g("MemUsage"));
+        let (net_rx, net_tx) = split_pair(&g("NetIO"));
+        let (blk_r, blk_w) = split_pair(&g("BlockIO"));
+        let labels = parse_labels(v["Labels"].as_str().unwrap_or(""));
+        let compose = match (
+            labels.get("com.docker.compose.project"),
+            labels.get("com.docker.compose.service"),
+        ) {
+            (Some(pr), Some(sv)) => Some(Compose {
+                project: pr.clone(),
+                service: sv.clone(),
+                workdir: labels.get("com.docker.compose.project.working_dir").cloned().unwrap_or_default(),
+                files: labels
+                    .get("com.docker.compose.project.config_files")
+                    .map(|f| f.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                    .unwrap_or_default(),
+            }),
+            _ => None,
+        };
+        out.containers.push(ContainerInfo {
+            id: v["ID"].as_str().unwrap_or("").chars().take(12).collect(),
+            image: v["Image"].as_str().unwrap_or("").to_string(),
+            ports: v["Ports"].as_str().unwrap_or("").to_string(),
+            running: v["State"].as_str() == Some("running"),
+            health: health.to_string(),
+            has_stats: st.is_some(),
+            cpu_pct: parse_pct(&g("CPUPerc")),
+            mem_pct_f: parse_pct(&g("MemPerc")),
+            mem_b: parse_size(&mem),
+            rx_b: parse_size(&net_rx),
+            tx_b: parse_size(&net_tx),
+            br_b: parse_size(&blk_r),
+            bw_b: parse_size(&blk_w),
+            cpu: g("CPUPerc"),
+            mem_pct: g("MemPerc"),
+            pids: g("PIDs"),
+            mem,
+            mem_limit,
+            compose,
+            status,
+            name,
+            ..Default::default()
+        });
+    }
+    out.containers.sort_by(|a, b| b.running.cmp(&a.running).then(a.name.cmp(&b.name)));
+    for (dev, txt) in &smart_txt {
+        if let Some(d) = parse_smart(dev, txt) {
+            out.smart.push(d);
+        }
+    }
+    if !out.has_docker && !out.has_smart {
+        let first = raw.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or(tr!("üres válasz", "empty response"));
+        out.notes.push(trf!("Váratlan kimenet: {}", "Unexpected output: {}", first));
+    }
+    out
+}
+
+// ───────────────────────── Formatters ─────────────────────────
+
+fn fmt_bytes(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < 4 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} B", b)
+    } else {
+        format!("{:.1} {}", v, U[i])
+    }
+}
+
+fn fmt_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        trf!("{} ó {} p", "{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        trf!("{} p {} mp", "{} m {} s", secs / 60, secs % 60)
+    } else {
+        trf!("{} mp", "{} s", secs)
+    }
+}
+
+fn status_hu(s: &str) -> &str {
+    match s {
+        "waiting" => tr!("Várakozik", "Waiting"),
+        "downloading" => tr!("Letöltés", "Downloading"),
+        "paused" => tr!("Szüneteltetve", "Paused"),
+        "finishing" => tr!("Befejezés", "Finishing"),
+        "finished" => tr!("Kész", "Done"),
+        "hash_checking" => tr!("Ellenőrzés", "Checking"),
+        "seeding" => tr!("Seedelés", "Seeding"),
+        "filehosting_waiting" => tr!("Várakozik (hoster)", "Waiting (hoster)"),
+        "extracting" => tr!("Kicsomagolás", "Extracting"),
+        "error" => tr!("Hiba", "Error"),
+        other => other,
+    }
+}
+
+fn can_pause(status: &str) -> bool {
+    matches!(
+        status,
+        "downloading" | "waiting" | "seeding" | "hash_checking" | "filehosting_waiting"
+    )
+}
+
+fn can_resume(status: &str) -> bool {
+    status == "paused"
+}
+
+/// Finished torrent: "resume" restarts seeding
+fn can_seed(t: &Task) -> bool {
+    t.status == "finished" && t.kind == "bt"
+}
+
+/// The NAS host name/IP from the given address (without scheme, port and path)
+fn host_of(base: &str) -> String {
+    let s = base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let s = s.split('/').next().unwrap_or(s);
+    if let Some(rest) = s.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_string();
+    }
+    s.split(':').next().unwrap_or(s).to_string()
+}
+
+/// Builds a Windows path from the destination folder reported by the NAS (e.g. "homes/user/Downloads").
+/// `base` can be empty, just a host name (MYNAS), a share (\\MYNAS\homes), an already existing
+/// complete folder path, or a network drive letter (Z:).
+fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, String> {
+    let rel: Vec<&str> = dest
+        .trim()
+        .split(|c| c == '/' || c == '\\')
+        .filter(|x| !x.is_empty())
+        .collect();
+    if rel.is_empty() {
+        return Err(tr!("A NAS nem adott meg célmappát ehhez a feladathoz.", "The NAS did not provide a destination folder for this task.").into());
+    }
+    let b = base.trim();
+    let bb = b.as_bytes();
+    // Network drive letter: the first element of the destination folder is the share name, which the drive replaces
+    if bb.len() >= 2 && bb[0].is_ascii_alphabetic() && bb[1] == b':' {
+        let drive = &b[..2];
+        return Ok(format!("{}\\{}", drive, rel[1..].join("\\")));
+    }
+    let segs: Vec<&str> = b
+        .split(|c| c == '/' || c == '\\')
+        .filter(|x| !x.is_empty())
+        .collect();
+    let host = segs.first().copied().unwrap_or(default_host);
+    let path: Vec<&str> = if segs.len() > 1 { segs[1..].to_vec() } else { Vec::new() };
+    let is_prefix = path.len() <= rel.len()
+        && path.iter().zip(rel.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y));
+    let full = if path.is_empty() || is_prefix {
+        rel.join("\\")
+    } else {
+        format!("{}\\{}", path.join("\\"), rel[1..].join("\\"))
+    };
+    Ok(format!("\\\\{}\\{}", host, full).trim_end_matches('\\').to_string())
+}
+
+/// Opens the download in Explorer: if the destination folder contains a folder named like the task
+/// (e.g. a torrent's folder), that one; if it's a single file, selects it; otherwise the destination folder.
+fn open_folder(base: &str, default_host: &str, dest: &str, title: &str) -> Result<String, String> {
+    let unc = resolve_folder(base, default_host, dest)?;
+    let shown = {
+        let t = title.trim();
+        let invalid = t.is_empty() || t.contains(|c| "<>:\"/\\|?*".contains(c));
+        if invalid { unc.clone() } else { format!("{}\\{}", unc, t) }
+    };
+    let shown_for_thread = shown.clone();
+    let fallback = unc.clone();
+    std::thread::spawn(move || {
+        // Network access can be slow, so we check it on a background thread
+        let p = std::path::Path::new(&shown_for_thread);
+        let mut cmd = std::process::Command::new("explorer");
+        if p.is_dir() {
+            cmd.arg(&shown_for_thread);
+        } else if p.is_file() {
+            cmd.arg(format!("/select,{}", shown_for_thread));
+        } else {
+            cmd.arg(&fallback);
+        }
+        let _ = cmd.spawn();
+    });
+    Ok(shown)
+}
+
+// ───────────────────────── Theme (shadcn / zinc) ─────────────────────────
+
+use eframe::egui::{
+    pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Layout, Margin, Rect,
+    RichText, Rounding, Sense, Shape, Stroke, TextEdit, Ui,
+};
+
+#[derive(Clone, Copy)]
+struct Pal {
+    bg: Color32,
+    card: Color32,
+    faint: Color32,
+    border: Color32,
+    input: Color32,
+    muted_fg: Color32,
+    fg: Color32,
+    primary: Color32,
+    primary_fg: Color32,
+    accent: Color32,
+    destructive: Color32,
+    ring: Color32,
+    ok: Color32,
+}
+
+impl Pal {
+    fn new(dark: bool) -> Self {
+        let c = Color32::from_rgb;
+        if dark {
+            Pal {
+                bg: c(9, 9, 11),
+                card: c(15, 15, 18),
+                faint: c(24, 24, 27),
+                border: c(39, 39, 42),
+                input: c(63, 63, 70),
+                muted_fg: c(161, 161, 170),
+                fg: c(250, 250, 250),
+                primary: c(250, 250, 250),
+                primary_fg: c(24, 24, 27),
+                accent: c(39, 39, 42),
+                destructive: c(239, 68, 68),
+                ring: c(113, 113, 122),
+                ok: c(34, 197, 94),
+            }
+        } else {
+            Pal {
+                bg: c(250, 250, 250),
+                card: c(255, 255, 255),
+                faint: c(250, 250, 250),
+                border: c(228, 228, 231),
+                input: c(212, 212, 216),
+                muted_fg: c(113, 113, 122),
+                fg: c(9, 9, 11),
+                primary: c(24, 24, 27),
+                primary_fg: c(250, 250, 250),
+                accent: c(244, 244, 245),
+                destructive: c(220, 38, 38),
+                ring: c(161, 161, 170),
+                ok: c(22, 163, 74),
+            }
+        }
+    }
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let load = |file: &str| std::fs::read(std::path::Path::new(&dir).join("Fonts").join(file)).ok();
+
+    let mut prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(b) = load("segoeui.ttf") {
+        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(b));
+        prop.insert(0, "segoe".into());
+        fonts.families.insert(FontFamily::Proportional, prop.clone());
+    }
+    let mut bold_family = prop.clone();
+    if let Some(b) = load("seguisb.ttf").or_else(|| load("segoeuib.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe-bold".into(), egui::FontData::from_owned(b));
+        bold_family.insert(0, "segoe-bold".into());
+    }
+    fonts.families.insert(FontFamily::Name("bold".into()), bold_family);
+    ctx.set_fonts(fonts);
+}
+
+fn apply_theme(ctx: &egui::Context, p: &Pal, dark: bool) {
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = p.bg;
+    v.window_fill = p.card;
+    v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.window_rounding = Rounding::same(10.0);
+    v.extreme_bg_color = p.card; // background of input fields
+    v.faint_bg_color = p.faint;
+    v.selection.bg_fill = if dark { Color32::from_rgb(63, 63, 70) } else { Color32::from_rgb(212, 212, 216) };
+    v.selection.stroke = Stroke::new(1.5_f32, p.ring);
+
+    let r = Rounding::same(6.0);
+    v.widgets.noninteractive.rounding = r;
+    v.widgets.inactive.rounding = r;
+    v.widgets.hovered.rounding = r;
+    v.widgets.active.rounding = r;
+    v.widgets.open.rounding = r;
+
+    v.widgets.noninteractive.bg_fill = p.card;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.fg);
+
+    v.widgets.inactive.bg_fill = p.card;
+    v.widgets.inactive.weak_bg_fill = p.card;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.input);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, p.fg);
+
+    v.widgets.hovered.bg_fill = p.accent;
+    v.widgets.hovered.weak_bg_fill = p.accent;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ring);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.fg);
+
+    v.widgets.active.bg_fill = p.accent;
+    v.widgets.active.weak_bg_fill = p.accent;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.ring);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.fg);
+
+    let mut style = (*ctx.style()).clone();
+    style.visuals = v;
+    style.spacing.item_spacing = vec2(8.0, 8.0);
+    style.spacing.button_padding = vec2(12.0, 6.0);
+    style.text_styles = [
+        (egui::TextStyle::Heading, bold(22.0)),
+        (egui::TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (egui::TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+        (egui::TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+        (egui::TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+    ]
+    .into_iter()
+    .collect();
+    ctx.set_style(style);
+}
+
+// ───────────────────────── shadcn-like elements ─────────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Primary,
+    Outline,
+    Ghost,
+    Destructive,
+}
+
+fn button(ui: &mut Ui, p: &Pal, label: &str, v: Variant, enabled: bool, full_width: bool) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), bold(13.5), Color32::PLACEHOLDER);
+    let w = if full_width { ui.available_width() } else { galley.size().x + 32.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(w, 34.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = enabled && resp.hovered();
+    let (fill, stroke, text) = match v {
+        Variant::Primary => (
+            if hovered { p.primary.gamma_multiply(0.88) } else { p.primary },
+            Stroke::NONE,
+            p.primary_fg,
+        ),
+        Variant::Outline => (
+            if hovered { p.accent } else { p.card },
+            Stroke::new(1.0_f32, p.input),
+            p.fg,
+        ),
+        Variant::Ghost => (
+            if hovered { p.accent } else { Color32::TRANSPARENT },
+            Stroke::NONE,
+            p.fg,
+        ),
+        Variant::Destructive => (
+            if hovered { p.destructive.gamma_multiply(0.88) } else { p.destructive },
+            Stroke::NONE,
+            Color32::from_rgb(250, 250, 250),
+        ),
+    };
+    let a = if enabled { 1.0 } else { 0.45 };
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            Rounding::same(6.0),
+            fill.gamma_multiply(a),
+            Stroke::new(stroke.width, stroke.color.gamma_multiply(a)),
+        );
+        let pos = rect.center() - galley.size() / 2.0;
+        painter.galley(pos, galley, text.gamma_multiply(a));
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Pause,
+    Play,
+    Trash,
+    Folder,
+    Stop,
+    Restart,
+    Update,
+    Seed,
+}
+
+/// Icon button at a given position (does not move the layout cursor)
+fn icon_button_at(
+    ui: &mut Ui,
+    p: &Pal,
+    rect: Rect,
+    id: Id,
+    icon: Icon,
+    tip: &str,
+    enabled: bool,
+    danger: bool,
+) -> bool {
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = enabled && resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        let fill = if danger { p.destructive.gamma_multiply(0.14) } else { p.accent };
+        painter.rect_filled(rect, Rounding::same(6.0), fill);
+    }
+    let col = if !enabled {
+        p.muted_fg.gamma_multiply(0.45)
+    } else if hovered && danger {
+        p.destructive
+    } else {
+        p.fg
+    };
+    let c = rect.center();
+    let s = Stroke::new(1.6_f32, col);
+    match icon {
+        Icon::Pause => {
+            for dx in [-3.5f32, 3.5] {
+                painter.rect_filled(
+                    Rect::from_center_size(pos2(c.x + dx, c.y), vec2(3.0, 11.0)),
+                    Rounding::same(1.0),
+                    col,
+                );
+            }
+        }
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(c.x - 3.0, c.y - 6.0),
+                    pos2(c.x - 3.0, c.y + 6.0),
+                    pos2(c.x + 6.5, c.y),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Trash => {
+            painter.line_segment([pos2(c.x - 7.0, c.y - 5.0), pos2(c.x + 7.0, c.y - 5.0)], s);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 2.5, c.y - 5.0),
+                    pos2(c.x - 2.5, c.y - 7.5),
+                    pos2(c.x + 2.5, c.y - 7.5),
+                    pos2(c.x + 2.5, c.y - 5.0),
+                ],
+                s,
+            ));
+            let body = Rect::from_min_max(pos2(c.x - 5.5, c.y - 5.0), pos2(c.x + 5.5, c.y + 7.0));
+            painter.rect_stroke(body, Rounding::same(2.0), s);
+            painter.line_segment([pos2(c.x - 2.0, c.y - 2.0), pos2(c.x - 2.0, c.y + 4.0)], s);
+            painter.line_segment([pos2(c.x + 2.0, c.y - 2.0), pos2(c.x + 2.0, c.y + 4.0)], s);
+        }
+        Icon::Stop => {
+            painter.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), Rounding::same(2.0), col);
+        }
+        Icon::Restart => {
+            // ~300° arc with an arrowhead
+            let r = 6.5f32;
+            let (a0, a1) = (0.55f32, 5.75f32);
+            let pts: Vec<egui::Pos2> = (0..=20)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * i as f32 / 20.0;
+                    pos2(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            let end = *pts.last().unwrap();
+            painter.add(Shape::line(pts, s));
+            let tan = vec2(-a1.sin(), a1.cos());
+            let nor = vec2(-tan.y, tan.x);
+            let tip = end + tan * 3.0;
+            painter.line_segment([tip, tip - tan * 4.5 + nor * 3.5], s);
+            painter.line_segment([tip, tip - tan * 4.5 - nor * 3.5], s);
+        }
+        Icon::Update => {
+            painter.line_segment([pos2(c.x, c.y - 7.0), pos2(c.x, c.y + 3.0)], s);
+            painter.add(Shape::line(
+                vec![pos2(c.x - 4.5, c.y - 1.5), pos2(c.x, c.y + 3.5), pos2(c.x + 4.5, c.y - 1.5)],
+                s,
+            ));
+            painter.line_segment([pos2(c.x - 7.0, c.y + 7.0), pos2(c.x + 7.0, c.y + 7.0)], s);
+        }
+        Icon::Seed => {
+            painter.line_segment([pos2(c.x, c.y + 4.0), pos2(c.x, c.y - 6.5)], s);
+            painter.add(Shape::line(
+                vec![pos2(c.x - 4.5, c.y - 2.0), pos2(c.x, c.y - 6.5), pos2(c.x + 4.5, c.y - 2.0)],
+                s,
+            ));
+            painter.line_segment([pos2(c.x - 7.0, c.y + 7.0), pos2(c.x + 7.0, c.y + 7.0)], s);
+        }
+        Icon::Folder => {
+            let body = Rect::from_min_max(pos2(c.x - 8.0, c.y - 3.5), pos2(c.x + 8.0, c.y + 6.5));
+            painter.rect_stroke(body, Rounding::same(2.0), s);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 8.0, c.y - 3.5),
+                    pos2(c.x - 8.0, c.y - 6.0),
+                    pos2(c.x - 3.0, c.y - 6.0),
+                    pos2(c.x - 1.0, c.y - 3.5),
+                ],
+                s,
+            ));
+        }
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    resp.on_hover_text(tip);
+    enabled && clicked
+}
+
+fn ellipsized(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts(|f| f.layout_job(job))
+}
+
+fn card<R>(ui: &mut Ui, p: &Pal, margin: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn muted(p: &Pal, text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).size(13.0).color(p.muted_fg)
+}
+
+fn field(ui: &mut Ui, p: &Pal, label: &str, value: &mut String, hint: &str, password: bool) -> egui::Response {
+    ui.label(RichText::new(label).font(bold(13.0)).color(p.fg));
+    ui.add(
+        TextEdit::singleline(value)
+            .password(password)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .margin(vec2(10.0, 8.0)),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RowAction {
+    Pause,
+    Resume,
+    Delete,
+    Folder,
+    /// Expanding/collapsing the row (speed chart)
+    Toggle,
+}
+
+/// A task row: name, status badge, progress and action buttons
+fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Option<RowAction> {
+    let w = ui.available_width();
+    let (rect, row_resp) = ui.allocate_exact_size(vec2(w, 88.0), Sense::click());
+    let mut act = None;
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+
+    if ui.rect_contains_pointer(rect) {
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(6.0, 4.0)), Rounding::same(6.0), p.faint);
+    }
+    if !last {
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, p.border));
+    }
+
+    // Expand arrow (clicking the row shows the speed chart)
+    let cc = pos2(rect.left() + 12.0, rect.center().y);
+    let chev = Stroke::new(1.6_f32, p.muted_fg);
+    // A finished task has nothing to show (no traffic), so it can't be expanded
+    let expandable = t.status != "finished";
+    if !expandable {
+    } else if expanded {
+        ui.painter().add(Shape::line(vec![pos2(cc.x - 4.0, cc.y - 2.0), pos2(cc.x, cc.y + 2.5), pos2(cc.x + 4.0, cc.y - 2.0)], chev));
+    } else {
+        ui.painter().add(Shape::line(vec![pos2(cc.x - 2.0, cc.y - 4.0), pos2(cc.x + 2.5, cc.y), pos2(cc.x - 2.0, cc.y + 4.0)], chev));
+    }
+
+    let pad = 28.0;
+    let (btn, gap) = (30.0, 4.0);
+    let btns_w = 4.0 * btn + 3.0 * gap;
+    let left_x = rect.left() + pad;
+    let right_x = rect.right() - pad;
+    let left_w = (right_x - btns_w - 16.0 - left_x).max(80.0);
+    let top = rect.top() + 14.0;
+
+    // Title
+    let title = ellipsized(ui, &t.title, bold(14.5), p.fg, left_w);
+    let title_rect = Rect::from_min_size(pos2(left_x, top), vec2(left_w, 20.0));
+    ui.painter().galley(title_rect.min, title, p.fg);
+    let _ = ui
+        .interact(title_rect, ui.id().with(("title", &t.id)), Sense::hover())
+        .on_hover_text(&t.title);
+
+    // Status badge
+    let y2 = top + 26.0;
+    let (b_fill, b_stroke, b_text) = match t.status.as_str() {
+        "downloading" => (p.primary, Stroke::NONE, p.primary_fg),
+        "error" => (p.destructive, Stroke::NONE, Color32::from_rgb(250, 250, 250)),
+        "finished" => (Color32::TRANSPARENT, Stroke::new(1.0_f32, p.input), p.fg),
+        _ => (p.accent, Stroke::NONE, p.fg),
+    };
+    let badge = ui
+        .painter()
+        .layout_no_wrap(status_hu(&t.status).to_string(), bold(11.5), b_text);
+    let badge_w = badge.size().x + 18.0;
+    let badge_rect = Rect::from_min_size(pos2(left_x, y2), vec2(badge_w, 20.0));
+    ui.painter()
+        .rect(badge_rect, Rounding::same(10.0), b_fill, b_stroke);
+    ui.painter()
+        .galley(badge_rect.center() - badge.size() / 2.0, badge, b_text);
+
+    // Statistics
+    let size_txt = if t.size > 0 { fmt_bytes(t.size) } else { "–".to_string() };
+    let mut stats = if t.status == "finished" {
+        size_txt
+    } else {
+        format!("{} / {}", fmt_bytes(t.downloaded), size_txt)
+    };
+    match t.status.as_str() {
+        "downloading" => {
+            stats += &format!("   ↓ {}/s", fmt_bytes(t.speed_down));
+            if t.speed_up > 0 {
+                stats += &format!("   ↑ {}/s", fmt_bytes(t.speed_up));
+            }
+            if t.speed_down > 0 && t.size > t.downloaded {
+                stats += &trf!("   ·   {} hátra", "   ·   {} left", fmt_eta((t.size - t.downloaded) / t.speed_down));
+            }
+        }
+        "seeding" => stats += &format!("   ↑ {}/s", fmt_bytes(t.speed_up)),
+        _ => {}
+    }
+    let sx = left_x + badge_w + 10.0;
+    let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, (left_w - badge_w - 10.0).max(40.0));
+    ui.painter()
+        .galley(pos2(sx, y2 + 10.0 - sg.size().y / 2.0), sg, p.muted_fg);
+
+    // Progress bar
+    let frac = if t.status == "finished" {
+        1.0
+    } else if t.size > 0 {
+        (t.downloaded as f32 / t.size as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let y3 = y2 + 20.0 + 12.0;
+    let bar = Rect::from_min_size(pos2(left_x, y3), vec2(left_w - 46.0, 6.0));
+    ui.painter().rect_filled(bar, Rounding::same(3.0), p.border);
+    if frac > 0.0 {
+        let fill = match t.status.as_str() {
+            "paused" => p.muted_fg,
+            "error" => p.destructive,
+            _ => p.ok,
+        };
+        let fw = (bar.width() * frac).max(6.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar.min, vec2(fw, 6.0)),
+            Rounding::same(3.0),
+            fill,
+        );
+    }
+    ui.painter().text(
+        pos2(left_x + left_w, y3 + 3.0),
+        Align2::RIGHT_CENTER,
+        format!("{}%", (frac * 100.0).floor() as u32),
+        FontId::new(12.5, FontFamily::Proportional),
+        p.muted_fg,
+    );
+
+    // Action buttons
+    let bx0 = right_x - btns_w;
+    let cy = rect.center().y;
+    let slot = |i: usize| {
+        Rect::from_center_size(
+            pos2(bx0 + btn / 2.0 + i as f32 * (btn + gap), cy),
+            vec2(btn, btn),
+        )
+    };
+    let base_id = ui.id();
+    let id = |k: &str| base_id.with((k, &t.id));
+    if icon_button_at(ui, p, slot(0), id("pause"), Icon::Pause, tr!("Szüneteltetés", "Pause"), can_pause(&t.status), false) {
+        act = Some(RowAction::Pause);
+    }
+    let (res_icon, res_tip, res_en) = if can_seed(t) {
+        (Icon::Seed, tr!("Seedelés indítása", "Start seeding"), true)
+    } else {
+        (Icon::Play, tr!("Folytatás", "Resume"), can_resume(&t.status))
+    };
+    if icon_button_at(ui, p, slot(1), id("resume"), res_icon, res_tip, res_en, false) {
+        act = Some(RowAction::Resume);
+    }
+    if icon_button_at(
+        ui,
+        p,
+        slot(2),
+        id("delete"),
+        Icon::Trash,
+        tr!("Törlés (a feladat, és ha kéred, a fájlok is)", "Delete (the task and, if you choose, the files too)"),
+        true,
+        true,
+    ) {
+        act = Some(RowAction::Delete);
+    }
+    if icon_button_at(
+        ui,
+        p,
+        slot(3),
+        id("folder"),
+        Icon::Folder,
+        tr!("Mappa megnyitása a NAS-on", "Open folder on the NAS"),
+        !t.dest.is_empty(),
+        false,
+    ) {
+        act = Some(RowAction::Folder);
+    }
+    if act.is_none() && expandable && row_resp.clicked() {
+        act = Some(RowAction::Toggle);
+    }
+    act
+}
+
+// ───────────────────────── Application ─────────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Downloads,
+    System,
+    Maintenance,
+}
+
+#[derive(Clone)]
+struct DeleteReq {
+    id: String,
+    title: String,
+    files: bool,
+}
+
+const CMD_DSM_CHECK: &str = "/usr/syno/sbin/synoupgrade --check";
+const CMD_DSM_DOWNLOAD: &str = "/usr/syno/sbin/synoupgrade --download";
+const CMD_DSM_START: &str = "/usr/syno/sbin/synoupgrade --start";
+const CMD_PKG_UPGRADE: &str = "/usr/syno/bin/synopkg upgradeall";
+
+#[derive(Clone, Copy, PartialEq)]
+enum SshKind {
+    DsmCheck,
+    DsmDownload,
+    DsmStart,
+    PkgUpgrade,
+    Container,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ContOp {
+    Start,
+    Stop,
+    Restart,
+    Update,
+}
+
+impl ContOp {
+    fn label(self) -> &'static str {
+        match self {
+            ContOp::Start => tr!("Indítás", "Start"),
+            ContOp::Stop => tr!("Leállítás", "Stop"),
+            ContOp::Restart => tr!("Újraindítás", "Restart"),
+            ContOp::Update => tr!("Frissítés", "Update"),
+        }
+    }
+}
+
+/// Checks the container name before it ends up in a shell command (Docker only allows these characters)
+fn safe_cname(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 128
+        && !n.starts_with(['-', '.'])
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+}
+
+/// Shell command to update a Compose project: pull + up -d, then compare the image ID
+fn update_script(name: &str, cp: &Compose) -> Result<String, String> {
+    let path_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || " /._-+@:~".contains(c));
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    if cp.workdir.is_empty() {
+        return Err(tr!("A Compose-projekt mappája ismeretlen, ezért nem tudom automatikusan frissíteni.", "The Compose project folder is unknown, so it cannot be updated automatically.").into());
+    }
+    if !ident(&cp.project) || !ident(&cp.service) || !path_ok(&cp.workdir) || !cp.files.iter().all(|f| path_ok(f)) {
+        return Err(tr!("A Compose-projekt adatai szokatlan karaktereket tartalmaznak, ezért biztonsági okból nem frissítem automatikusan.", "The Compose project data contains unusual characters, so it is not updated automatically for safety.").into());
+    }
+    let files: String = cp.files.iter().map(|f| format!(" -f \"{}\"", f)).collect();
+    Ok(format!(
+        "if docker compose version >/dev/null 2>&1; then DC=\"docker compose\"; \
+         elif command -v docker-compose >/dev/null 2>&1; then DC=docker-compose; \
+         else echo \"{nodc}\"; exit 127; fi; \
+         cd \"{wd}\" || exit 1; \
+         B=$(docker inspect -f \"{{{{.Image}}}}\" {name} 2>/dev/null); \
+         $DC -p \"{pr}\"{files} pull {sv} 2>&1 && $DC -p \"{pr}\"{files} up -d {sv} 2>&1; RC=$?; \
+         A=$(docker inspect -f \"{{{{.Image}}}}\" {name} 2>/dev/null); \
+         if [ \"$B\" != \"$A\" ]; then echo \"##RESULT updated\"; else echo \"##RESULT uptodate\"; fi; exit $RC",
+        wd = cp.workdir,
+        name = name,
+        pr = cp.project,
+        sv = cp.service,
+        files = files,
+        nodc = tr!("A docker compose nem található a NAS-on.", "docker compose was not found on the NAS."),
+    ))
+}
+
+fn container_summary(label: &str, code: i32, out: &str) -> Summary {
+    let res = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("##RESULT ").map(|r| r.trim().to_string()));
+    let tail: Vec<String> = {
+        let all: Vec<&str> = out
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with("##RESULT"))
+            .collect();
+        let from = all.len().saturating_sub(5);
+        all[from..].iter().map(|l| l.chars().take(180).collect()).collect()
+    };
+    if code != 0 {
+        return Summary { ok: false, title: trf!("{}: hibával tért vissza (kód: {}).", "{}: finished with an error (code: {}).", label, code), lines: tail };
+    }
+    match res.as_deref() {
+        Some("updated") => Summary { ok: true, title: trf!("{}: az image frissült, a konténer újra lett létrehozva.", "{}: the image was updated and the container was recreated.", label), lines: vec![] },
+        Some("uptodate") => Summary { ok: true, title: trf!("{}: már a legfrissebb image fut, nem történt változás.", "{}: already running the latest image, nothing changed.", label), lines: vec![] },
+        _ => Summary { ok: true, title: trf!("{}: kész.", "{}: done.", label), lines: vec![] },
+    }
+}
+
+struct Summary {
+    ok: bool,
+    title: String,
+    lines: Vec<String>,
+}
+
+struct App {
+    metrics: Metrics,
+    /// Time range of the charts in seconds
+    range: f32,
+    /// Expanded downloads / containers (chart details)
+    exp_tasks: HashSet<String>,
+    expanded: HashSet<String>,
+    /// Previous counter values per container, for computing rates
+    cum: HashMap<String, (Instant, f64, f64, f64, f64)>,
+    confirm_cont: Option<(ContOp, String)>,
+    cont_summary: Option<Summary>,
+    cont_label: String,
+    ssh_kind: SshKind,
+    ssh_run_out: String,
+    ssh_summary: Option<Summary>,
+    probe: Option<Probe>,
+    probe_err: Option<String>,
+    probe_running: bool,
+    probe_tried: bool,
+    probe_auto: bool,
+    probe_last: Instant,
+    probe_at: String,
+    cfg: Config,
+    host: String,
+    user: String,
+    pass: String,
+    otp: String,
+    insecure: bool,
+    smb_host: String,
+    dark: bool,
+    show_settings: bool,
+    remember: bool,
+    search: String,
+
+    logged_in: bool,
+    connecting: bool,
+    status: String,
+    status_is_error: bool,
+
+    links: String,
+    dest: String,
+    tasks: Vec<Task>,
+    /// Delete awaiting confirmation
+    confirm_delete: Option<DeleteReq>,
+    tab: Tab,
+    tasks_loaded: bool,
+    sys: Option<SysInfo>,
+    sys_pending: bool,
+    last_sys: Instant,
+    ssh_port: String,
+    ssh_log: String,
+    ssh_running: bool,
+    ssh_cmd: String,
+    ssh_sudo: bool,
+    confirm_upgrade: bool,
+
+    tx: Sender<Cmd>,
+    rx: Receiver<Event>,
+    last_refresh: Instant,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (cmd_tx, cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || worker(cmd_rx, ev_tx, ctx));
+
+        let cfg = load_config();
+        let cfg_remember = cfg.remember;
+        set_lang_en(cfg.lang == "en");
+        setup_fonts(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx, &Pal::new(cfg.dark), cfg.dark);
+
+        let mut app = App {
+            metrics: Metrics::default(),
+            range: 900.0,
+            exp_tasks: HashSet::new(),
+            expanded: HashSet::new(),
+            cum: HashMap::new(),
+            confirm_cont: None,
+            cont_summary: None,
+            cont_label: String::new(),
+            ssh_kind: SshKind::Custom,
+            ssh_run_out: String::new(),
+            ssh_summary: None,
+            probe: None,
+            probe_err: None,
+            probe_running: false,
+            probe_tried: false,
+            probe_auto: true,
+            probe_last: Instant::now(),
+            probe_at: String::new(),
+            host: cfg.host.clone(),
+            user: cfg.user.clone(),
+            insecure: cfg.insecure,
+            smb_host: cfg.smb_host.clone(),
+            ssh_port: cfg.ssh_port.clone(),
+            dark: cfg.dark,
+            show_settings: false,
+            remember: cfg_remember,
+            search: String::new(),
+            cfg,
+            pass: String::new(),
+            otp: String::new(),
+            logged_in: false,
+            connecting: false,
+            status: tr!("Add meg a NAS adatait és jelentkezz be.", "Enter your NAS details and sign in.").into(),
+            status_is_error: false,
+            links: String::new(),
+            dest: String::new(),
+            tasks: Vec::new(),
+            confirm_delete: None,
+            tab: Tab::Downloads,
+            tasks_loaded: false,
+            sys: None,
+            sys_pending: false,
+            last_sys: Instant::now(),
+            ssh_log: String::new(),
+            ssh_running: false,
+            ssh_cmd: String::new(),
+            ssh_sudo: true,
+            confirm_upgrade: false,
+            tx: cmd_tx,
+            rx: ev_rx,
+            last_refresh: Instant::now(),
+        };
+        // Automatic sign-in if the password is saved
+        if app.remember && !app.host.trim().is_empty() && !app.user.trim().is_empty() {
+            if let Some(pw) = secret::load(&app.secret_key()) {
+                app.pass = pw;
+                app.connect();
+            }
+        }
+        app
+    }
+
+    /// Key of the saved password in the credential manager
+    fn secret_key(&self) -> String {
+        format!("{}@{}", self.user.trim(), self.base_url())
+    }
+
+    fn base_url(&self) -> String {
+        let h = self.host.trim().trim_end_matches('/');
+        if h.starts_with("http://") || h.starts_with("https://") {
+            h.to_string()
+        } else {
+            format!("http://{}", h)
+        }
+    }
+
+    fn info(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+        self.status_is_error = false;
+    }
+
+    fn error(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+        self.status_is_error = true;
+    }
+
+    fn connect(&mut self) {
+        if self.host.trim().is_empty() || self.user.trim().is_empty() {
+            self.error(tr!("A cím és a felhasználónév kötelező.", "Address and username are required."));
+            return;
+        }
+        self.connecting = true;
+        self.info(tr!("Kapcsolódás…", "Connecting…"));
+        let _ = self.tx.send(Cmd::Login(Creds {
+            base: self.base_url(),
+            user: self.user.trim().to_string(),
+            pass: self.pass.clone(),
+            otp: self.otp.clone(),
+            did: self.cfg.did.clone(),
+            insecure: self.insecure,
+        }));
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::LoggedIn { did } => {
+                    self.tasks_loaded = false;
+                    self.logged_in = true;
+                    self.connecting = false;
+                    self.otp.clear();
+                    self.cfg.host = self.host.clone();
+                    self.cfg.user = self.user.clone();
+                    self.cfg.insecure = self.insecure;
+                    self.cfg.smb_host = self.smb_host.clone();
+                    self.cfg.dark = self.dark;
+                    self.cfg.remember = self.remember;
+                    let key = self.secret_key();
+                    if self.remember {
+                        secret::save(&key, &self.pass);
+                    } else {
+                        secret::delete(&key);
+                    }
+                    if let Some(d) = did {
+                        self.cfg.did = d;
+                    }
+                    save_config(&self.cfg);
+                    self.info(tr!("Csatlakozva.", "Connected."));
+                    let _ = self.tx.send(Cmd::Refresh);
+                    self.last_refresh = Instant::now();
+                }
+                Event::LoggedOut => {
+                    self.logged_in = false;
+                    self.connecting = false;
+                    self.tasks.clear();
+                    self.confirm_delete = None;
+                    self.tasks_loaded = false;
+                    self.metrics = Metrics::default();
+                    self.cum.clear();
+                    self.expanded.clear();
+                    self.exp_tasks.clear();
+                    self.confirm_cont = None;
+                    self.cont_summary = None;
+                    self.probe_auto = true;
+                    self.probe = None;
+                    self.probe_err = None;
+                    self.probe_running = false;
+                    self.probe_tried = false;
+                    self.sys = None;
+                    self.sys_pending = false;
+                    self.info(tr!("Kijelentkezve.", "Signed out."));
+                }
+                Event::Tasks(t) => {
+                    self.metrics.begin();
+                    let (mut down, mut up) = (0.0f32, 0.0f32);
+                    for x in &t {
+                        down += x.speed_down as f32;
+                        up += x.speed_up as f32;
+                        if matches!(x.status.as_str(), "downloading" | "seeding") {
+                            self.metrics.put(&format!("t:{}:down", x.id), x.speed_down as f32);
+                            self.metrics.put(&format!("t:{}:up", x.id), x.speed_up as f32);
+                        }
+                    }
+                    self.metrics.put("dl:down", down);
+                    self.metrics.put("dl:up", up);
+                    self.tasks = t;
+                    self.tasks_loaded = true;
+                }
+                Event::Info(s) => self.info(s),
+                Event::Sys(s) => {
+                    self.metrics.begin();
+                    let m = &mut self.metrics;
+                    if let Some(v) = s.cpu { m.put("cpu", v); }
+                    if let Some(v) = s.mem { m.put("mem", v); }
+                    if let Some(v) = s.swap { m.put("swap", v); }
+                    if s.cpu.is_some() || s.mem.is_some() {
+                        m.put("rx", s.rx as f32);
+                        m.put("tx", s.tx as f32);
+                    }
+                    if let Some((a, b, c)) = s.load {
+                        m.put("load:1", a);
+                        m.put("load:5", b);
+                        m.put("load:15", c);
+                    }
+                    if let Some(v) = s.disk_r { m.put("dio:r", v as f32); }
+                    if let Some(v) = s.disk_w { m.put("dio:w", v as f32); }
+                    if let Some(v) = s.disk_util { m.put("dio:util", v); }
+                    if let Some(t) = s.temp { m.put("temp", t as f32); }
+                    for d in &s.disks {
+                        if let Some(t) = d.temp { m.put(&format!("dt:{}", d.name), t as f32); }
+                    }
+                    for v in &s.volumes {
+                        if v.total > 0 {
+                            m.put(&format!("vol:{}", v.name), 100.0 * v.used as f32 / v.total as f32);
+                        }
+                    }
+                    m.gc();
+                    self.sys = Some(s);
+                    self.sys_pending = false;
+                }
+                Event::SshOut(t) => {
+                    self.ssh_run_out.push_str(&t);
+                    self.ssh_log.push_str(&t);
+                    if self.ssh_log.len() > 200_000 {
+                        let cut = self.ssh_log.len() - 150_000;
+                        let cut = (cut..self.ssh_log.len()).find(|i| self.ssh_log.is_char_boundary(*i)).unwrap_or(0);
+                        self.ssh_log.drain(..cut);
+                    }
+                }
+                Event::SshDone(r) => {
+                    self.ssh_running = false;
+                    let container = self.ssh_kind == SshKind::Container;
+                    match r {
+                        Ok(code) => {
+                            self.ssh_log.push_str(&trf!("\n[kilépési kód: {}]\n", "\n[exit code: {}]\n", code));
+                            if container {
+                                self.ssh_summary = None;
+                                self.cont_summary = Some(container_summary(&self.cont_label, code, &self.ssh_run_out));
+                            } else {
+                                self.ssh_summary = summarize(self.ssh_kind, code, &self.ssh_run_out);
+                            }
+                            self.info(tr!("SSH parancs lefutott.", "SSH command finished."));
+                        }
+                        Err(e) => {
+                            self.ssh_log.push_str(&trf!("\n[hiba] {}\n", "\n[error] {}\n", e));
+                            let sm = Summary { ok: false, title: tr!("A parancs nem futott le", "The command did not run").into(), lines: vec![e.clone()] };
+                            if container {
+                                self.cont_summary = Some(Summary { title: trf!("{}: nem sikerült", "{}: failed", self.cont_label), ..sm });
+                            } else {
+                                self.ssh_summary = Some(sm);
+                            }
+                            self.error(e);
+                        }
+                    }
+                    if container {
+                        // Read the new state right away
+                        self.probe_tried = false;
+                    }
+                }
+                Event::Probe(r) => {
+                    self.probe_running = false;
+                    self.probe_last = Instant::now();
+                    match r {
+                        Ok(pr) => {
+                            let mut merged = self.probe.take().unwrap_or_default();
+                            let (has_docker, has_smart) = (pr.has_docker, pr.has_smart);
+                            if has_docker {
+                                let mut conts = pr.containers;
+                                self.apply_rates(&mut conts);
+                                self.record_containers(&conts);
+                                merged.containers = conts;
+                                merged.notes = pr.notes;
+                            } else if !has_smart {
+                                merged.notes = pr.notes;
+                            }
+                            if has_smart {
+                                merged.smart = pr.smart;
+                            }
+                            self.probe = Some(merged);
+                            self.probe_err = None;
+                            self.probe_at = chrono::Local::now().format("%H:%M:%S").to_string();
+                        }
+                        Err(e) => {
+                            // Don't retry over and over with wrong SSH credentials (DSM may ban the address)
+                            if self.probe_auto {
+                                self.probe_auto = false;
+                                self.probe_err = Some(trf!("{} – az automatikus lekérdezést kikapcsoltam.", "{} – automatic polling has been turned off.", e));
+                            } else {
+                                self.probe_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Event::SshFingerprint(fp) => {
+                    self.cfg.ssh_fp = fp;
+                    save_config(&self.cfg);
+                }
+                Event::Error(s) => {
+                    self.connecting = false;
+                    self.error(s);
+                }
+            }
+        }
+    }
+
+    /// Rate from network and disk counters (difference of two samples)
+    fn apply_rates(&mut self, conts: &mut [ContainerInfo]) {
+        let now = Instant::now();
+        for c in conts.iter_mut() {
+            if !c.has_stats {
+                continue;
+            }
+            if let Some((t0, rx0, tx0, br0, bw0)) = self.cum.get(&c.name).copied() {
+                let dt = now.duration_since(t0).as_secs_f64();
+                if dt >= 1.0 {
+                    // The counter resets on reboot: report 0 in that case
+                    let rate = |cur: f64, prev: f64| if cur >= prev { (cur - prev) / dt } else { 0.0 };
+                    c.rx_rate = Some(rate(c.rx_b, rx0));
+                    c.tx_rate = Some(rate(c.tx_b, tx0));
+                    c.br_rate = Some(rate(c.br_b, br0));
+                    c.bw_rate = Some(rate(c.bw_b, bw0));
+                }
+            }
+            self.cum.insert(c.name.clone(), (now, c.rx_b, c.tx_b, c.br_b, c.bw_b));
+        }
+    }
+
+    fn record_containers(&mut self, conts: &[ContainerInfo]) {
+        self.metrics.begin();
+        let (mut cpu, mut mem) = (0.0f32, 0.0f32);
+        let (mut rx, mut tx, mut br, mut bw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut any_net, mut any_blk) = (false, false);
+        for c in conts.iter().filter(|c| c.has_stats) {
+            let m = &mut self.metrics;
+            m.put(&ck(&c.name, "cpu"), c.cpu_pct);
+            m.put(&ck(&c.name, "mem"), c.mem_b as f32);
+            cpu += c.cpu_pct;
+            mem += c.mem_b as f32;
+            if let (Some(a), Some(b)) = (c.rx_rate, c.tx_rate) {
+                m.put(&ck(&c.name, "rx"), a as f32);
+                m.put(&ck(&c.name, "tx"), b as f32);
+                rx += a;
+                tx += b;
+                any_net = true;
+            }
+            if let (Some(a), Some(b)) = (c.br_rate, c.bw_rate) {
+                m.put(&ck(&c.name, "br"), a as f32);
+                m.put(&ck(&c.name, "bw"), b as f32);
+                br += a;
+                bw += b;
+                any_blk = true;
+            }
+        }
+        let m = &mut self.metrics;
+        if conts.iter().any(|c| c.has_stats) {
+            m.put("docker:cpu", cpu);
+            m.put("docker:mem", mem);
+        }
+        if any_net {
+            m.put("docker:rx", rx as f32);
+            m.put("docker:tx", tx as f32);
+        }
+        if any_blk {
+            m.put("docker:br", br as f32);
+            m.put("docker:bw", bw as f32);
+        }
+    }
+
+    fn run_container_op(&mut self, op: ContOp, name: &str) {
+        if self.ssh_running {
+            return;
+        }
+        if !safe_cname(name) {
+            self.error(tr!("Érvénytelen konténernév.", "Invalid container name."));
+            return;
+        }
+        let body = match op {
+            ContOp::Start => format!("docker start {} 2>&1", name),
+            ContOp::Stop => format!("docker stop {} 2>&1", name),
+            ContOp::Restart => format!("docker restart {} 2>&1", name),
+            ContOp::Update => {
+                let cp = self
+                    .probe
+                    .as_ref()
+                    .and_then(|p| p.containers.iter().find(|c| c.name == name))
+                    .and_then(|c| c.compose.clone());
+                match cp {
+                    Some(cp) => match update_script(name, &cp) {
+                        Ok(sc) => sc,
+                        Err(e) => {
+                            self.error(e);
+                            return;
+                        }
+                    },
+                    None => {
+                        self.error(tr!("Ez a konténer nem Docker Compose projekt része, ezért innen nem frissíthető.", "This container is not part of a Docker Compose project, so it cannot be updated from here."));
+                        return;
+                    }
+                }
+            }
+        };
+        self.cont_label = format!("{} – {}", op.label(), name);
+        self.cont_summary = None;
+        let cmd = format!("sh -c '{}{}'", SH_PATH, body);
+        self.start_ssh_as(SshKind::Container, &cmd, true);
+    }
+
+    /// Switches the UI language between Hungarian and English and saves the choice
+    fn switch_lang(&mut self) {
+        let en = !is_en();
+        set_lang_en(en);
+        self.cfg.lang = if en { "en" } else { "hu" }.to_string();
+        save_config(&self.cfg);
+    }
+
+    fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        self.cfg.dark = dark;
+        apply_theme(ctx, &Pal::new(dark), dark);
+        save_config(&self.cfg);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events();
+
+        if self.logged_in && self.last_refresh.elapsed() > Duration::from_secs(3) {
+            let _ = self.tx.send(Cmd::Refresh);
+            self.last_refresh = Instant::now();
+        }
+        // For the history we also collect data in the background (less often if the NAS tab isn't open)
+        let sys_every = if self.tab == Tab::System { 5 } else { 15 };
+        if self.logged_in
+            && !self.sys_pending
+            && (self.sys.is_none() || self.last_sys.elapsed() > Duration::from_secs(sys_every))
+        {
+            self.sys_pending = true;
+            self.last_sys = Instant::now();
+            let _ = self.tx.send(Cmd::SysInfo);
+        }
+        // Docker: refreshed every 15 s on the NAS tab, less often in the background (only if Auto is on).
+        // S.M.A.R.T. runs only on first load and manual refresh (so we don't wake the disks).
+        let probe_every = if self.tab == Tab::System { 15 } else { 60 };
+        if self.logged_in && !self.probe_running {
+            if self.tab == Tab::System && !self.probe_tried {
+                let smart = self.probe.as_ref().map_or(true, |p| !p.has_smart && p.smart.is_empty());
+                self.start_probe(true, smart);
+            } else if self.probe_auto
+                && self.probe.is_some()
+                && self.probe_last.elapsed() > Duration::from_secs(probe_every)
+            {
+                self.start_probe(true, false);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        let p = Pal::new(self.dark);
+
+        // Status bar
+        egui::TopBottomPanel::bottom("status")
+            .frame(Frame::none().fill(p.card).inner_margin(Margin::symmetric(16.0, 8.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    let dot = if self.status_is_error {
+                        p.destructive
+                    } else if self.logged_in {
+                        p.ok
+                    } else {
+                        p.muted_fg
+                    };
+                    ui.painter().circle_filled(r.center(), 3.5, dot);
+                    let col = if self.status_is_error { p.destructive } else { p.muted_fg };
+                    ui.label(RichText::new(&self.status).size(12.5).color(col));
+                });
+            });
+
+        // Content
+        let content_w = if self.logged_in { 960.0 } else { 420.0 };
+        let side = ((ctx.screen_rect().width() - content_w) / 2.0).max(20.0);
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(p.bg))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    Frame::none()
+                        .inner_margin(Margin { left: side, right: side, top: 24.0, bottom: 24.0 })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if !self.logged_in && self.connecting {
+                                self.loading_ui(ui, &p);
+                            } else if !self.logged_in {
+                                self.login_ui(ui, &p);
+                            } else {
+                                self.main_ui(ui, ctx, &p);
+                            }
+                        });
+                });
+            });
+
+        self.delete_dialog(ctx, &p);
+        self.upgrade_dialog(ctx, &p);
+        self.cont_dialog(ctx, &p);
+    }
+}
+
+impl App {
+    fn loading_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        ui.add_space(120.0);
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Spinner::new().size(32.0).color(p.fg));
+            ui.add_space(12.0);
+            ui.label(RichText::new(tr!("Kapcsolódás a NAS-hoz…", "Connecting to the NAS…")).font(bold(16.0)).color(p.fg));
+            ui.label(muted(p, self.host.trim().to_string()));
+        });
+        // Keep repainting because of the spinning icon
+        ui.ctx().request_repaint();
+    }
+
+    fn login_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let mut toggle_lang = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, p, tr!("English", "Magyar"), Variant::Ghost, true, false).on_hover_text(tr!("Switch to English", "Váltás magyarra")).clicked() {
+                    toggle_lang = true;
+                }
+            });
+        });
+        if toggle_lang {
+            self.switch_lang();
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Synology Download Station").font(bold(24.0)).color(p.fg));
+        ui.label(muted(p, tr!("Jelentkezz be a NAS-odra a letöltések kezeléséhez.", "Sign in to your NAS to manage your downloads.")));
+        ui.add_space(8.0);
+
+        let mut submit = false;
+        card(ui, p, 20.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            field(ui, p, tr!("NAS címe", "NAS address"), &mut self.host, tr!("pl. 192.0.2.10:5000 vagy https://nas.example.com:5001", "e.g. 192.0.2.10:5000 or https://nas.example.com:5001"), false);
+            ui.add_space(8.0);
+            field(ui, p, tr!("Felhasználó", "Username"), &mut self.user, "", false);
+            ui.add_space(8.0);
+            let r1 = field(ui, p, tr!("Jelszó", "Password"), &mut self.pass, "", true);
+            ui.add_space(8.0);
+            let r2 = field(ui, p, tr!("2FA kód", "2FA code"), &mut self.otp, tr!("csak 2 lépcsős azonosításnál", "only for 2-step verification"), false);
+            ui.add_space(8.0);
+            field(
+                ui,
+                p,
+                tr!("Hálózati mappa (mappák megnyitásához)", "Network folder (for opening folders)"),
+                &mut self.smb_host,
+                tr!("pl. MYNAS  (üresen a NAS címét használja)", "e.g. MYNAS  (leave empty to use the NAS address)"),
+                false,
+            );
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.insecure,
+                RichText::new(tr!("Önaláírt HTTPS tanúsítvány elfogadása", "Accept self-signed HTTPS certificate")).size(13.0),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.remember,
+                RichText::new(tr!("Emlékezz rám (automatikus belépés indításkor)", "Remember me (sign in automatically on startup)")).size(13.0),
+            );
+            ui.add_space(8.0);
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (r1.lost_focus() || r2.lost_focus()) && enter {
+                submit = true;
+            }
+            if button(ui, p, tr!("Bejelentkezés", "Sign in"), Variant::Primary, !self.connecting, true).clicked() {
+                submit = true;
+            }
+        });
+        if submit && !self.connecting {
+            self.connect();
+        }
+    }
+
+    fn main_ui(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Pal) {
+        let active = self.tasks.iter().filter(|t| t.status == "downloading").count();
+        let mut logout = false;
+        let mut toggle_theme = false;
+        let mut toggle_lang = false;
+        let mut toggle_settings = false;
+        let mut save_settings = false;
+
+        // Header
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(tr!("Letöltések", "Downloads")).font(bold(24.0)).color(p.fg));
+                ui.label(muted(p, trf!("{} feladat · {} aktív letöltés", "{} tasks · {} active downloads", self.tasks.len(), active)));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, p, tr!("Kijelentkezés", "Sign out"), Variant::Outline, true, false).on_hover_text(tr!("Kilép a NAS-ról (a mentett jelszó megmarad, ha az „Emlékezz rám” be van jelölve)", "Signs out of the NAS (the saved password is kept if “Remember me” is checked)")).clicked() {
+                    logout = true;
+                }
+                if button(ui, p, tr!("Beállítások", "Settings"), Variant::Ghost, true, false).on_hover_text(tr!("Hálózati mappa és SSH port beállítása", "Set the network folder and SSH port")).clicked() {
+                    toggle_settings = true;
+                }
+                let label = if self.dark { tr!("Világos téma", "Light theme") } else { tr!("Sötét téma", "Dark theme") };
+                if button(ui, p, label, Variant::Ghost, true, false).on_hover_text(tr!("Világos/sötét téma váltása", "Switch between light and dark theme")).clicked() {
+                    toggle_theme = true;
+                }
+                if button(ui, p, tr!("English", "Magyar"), Variant::Ghost, true, false).on_hover_text(tr!("Switch to English", "Váltás magyarra")).clicked() {
+                    toggle_lang = true;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        if self.show_settings {
+            let example = self
+                .tasks
+                .iter()
+                .find(|t| !t.dest.is_empty())
+                .map(|t| resolve_folder(&self.smb_host, &host_of(&self.base_url()), &t.dest).unwrap_or_default());
+            card(ui, p, 16.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new(tr!("Mappa megnyitása", "Open folder")).font(bold(15.0)).color(p.fg));
+                ui.label(muted(
+                    p,
+                    tr!("Add meg a NAS gépnevét vagy IP-jét (pl. MYNAS), vagy egy megosztást (\\\\MYNAS\\homes), vagy egy hálózati meghajtó betűjelét (Z:). Üresen a bejelentkezési cím gépneve lesz.", "Enter the NAS host name or IP (e.g. MYNAS), a share (\\\\MYNAS\\homes) or a network drive letter (Z:). If left empty, the host name from the sign-in address is used."),
+                ));
+                ui.add(
+                    TextEdit::singleline(&mut self.smb_host)
+                        .hint_text("pl. MYNAS")
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr!("SSH port (a Karbantartás fülhöz)", "SSH port (for the Maintenance tab)")).font(bold(13.0)).color(p.fg));
+                ui.add(
+                    TextEdit::singleline(&mut self.ssh_port)
+                        .hint_text("22")
+                        .desired_width(120.0)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                if let Some(e) = &example {
+                    ui.label(muted(p, trf!("Így nyílik meg az első feladat mappája: {}", "This is how the first task's folder will open: {}", e)));
+                }
+                ui.add_space(2.0);
+                if button(ui, p, tr!("Mentés", "Save"), Variant::Primary, true, false).on_hover_text(tr!("A beállítások mentése", "Save settings")).clicked() {
+                    save_settings = true;
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        // Tabs
+        ui.horizontal(|ui| {
+            for (t, label) in [
+                (Tab::Downloads, tr!("Letöltések", "Downloads")),
+                (Tab::System, tr!("NAS állapot", "NAS status")),
+                (Tab::Maintenance, tr!("Karbantartás (SSH)", "Maintenance (SSH)")),
+            ] {
+                let v = if self.tab == t { Variant::Primary } else { Variant::Ghost };
+                let tip = match t {
+                    Tab::Downloads => tr!("Letöltések kezelése", "Manage downloads"),
+                    Tab::System => tr!("A NAS terhelése, tárhelye, lemezei és konténerei", "NAS load, storage, disks and containers"),
+                    Tab::Maintenance => tr!("DSM- és csomagfrissítés SSH-n keresztül", "DSM and package updates over SSH"),
+                };
+                if button(ui, p, label, v, true, false).on_hover_text(tip).clicked() {
+                    self.tab = t;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // Header actions
+        if logout {
+            let _ = self.tx.send(Cmd::Logout);
+        }
+        if toggle_settings {
+            self.show_settings = !self.show_settings;
+        }
+        if save_settings {
+            self.cfg.smb_host = self.smb_host.clone();
+            self.cfg.ssh_port = self.ssh_port.clone();
+            save_config(&self.cfg);
+            self.show_settings = false;
+            self.info(tr!("Beállítások elmentve.", "Settings saved."));
+        }
+        if toggle_lang {
+            self.switch_lang();
+        }
+        if toggle_theme {
+            let d = !self.dark;
+            self.set_dark(ctx, d);
+        }
+        match self.tab {
+            Tab::Downloads => self.downloads_ui(ui, p),
+            Tab::System => self.system_ui(ui, p),
+            Tab::Maintenance => self.maintenance_ui(ui, p),
+        }
+    }
+
+    fn downloads_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        // New download
+        let mut add_clicked = false;
+        card(ui, p, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(tr!("Új letöltés", "New download")).font(bold(15.0)).color(p.fg));
+            ui.label(muted(p, tr!("Egy link vagy magnet soronként.", "One link or magnet per line.")));
+            ui.add_space(2.0);
+            ui.add(
+                TextEdit::multiline(&mut self.links)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr!("https://…  vagy  magnet:?xt=…", "https://…  or  magnet:?xt=…"))
+                    .margin(vec2(10.0, 8.0)),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.dest)
+                        .hint_text(tr!("Célmappa (opcionális), pl. letoltesek/film", "Destination folder (optional), e.g. downloads/movies"))
+                        .desired_width(320.0)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                let has = !self.links.trim().is_empty();
+                if button(ui, p, tr!("Hozzáadás", "Add"), Variant::Primary, has, false).on_hover_text(tr!("A megadott linkek/magnetek elküldése a Download Station-nek", "Send the given links/magnets to Download Station")).clicked() {
+                    add_clicked = true;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // Total transfer speed
+        if self.metrics.get("dl:down").map_or(false, |q| q.len() >= 2) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr!("Átviteli sebesség", "Transfer speed")).font(bold(15.0)).color(p.fg));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| range_picker(ui, &mut self.range));
+            });
+            let ch = Chart::new(
+                tr!("Összes letöltés", "All downloads"),
+                vec![cs(tr!("Letöltés", "Download"), "dl:down", p.ok), cs(tr!("Feltöltés", "Upload"), "dl:up", pal_color(2))],
+                f_rate,
+            )
+            .sub(tr!("A Download Station összesített sebessége", "Combined Download Station speed"))
+            .height(110.0);
+            chart(ui, p, &self.metrics, self.range, &ch);
+            ui.add_space(8.0);
+        }
+
+        // Task list
+        let tasks = self.tasks.clone();
+        let q = self.search.trim().to_lowercase();
+        let shown: Vec<Task> = tasks
+            .iter()
+            .filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        let any_active = tasks.iter().any(|t| can_pause(&t.status));
+        let any_paused = tasks.iter().any(|t| can_resume(&t.status));
+        let mut pause_all = false;
+        let mut resume_all = false;
+        let mut refresh = false;
+        let mut row_act: Option<(usize, RowAction)> = None;
+        let loaded = self.tasks_loaded;
+
+        card(ui, p, 0.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::none().inner_margin(Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(34.0);
+                    ui.label(RichText::new(tr!("Feladatok", "Tasks")).font(bold(15.0)).color(p.fg));
+                    ui.add_space(6.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.search)
+                            .hint_text(tr!("Keresés a letöltések között…", "Search downloads…"))
+                            .desired_width(230.0)
+                            .margin(vec2(10.0, 8.0)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, p, tr!("Frissítés", "Refresh"), Variant::Ghost, true, false).on_hover_text(tr!("A letöltéslista azonnali frissítése (egyébként 3 mp-enként automatikus)", "Refresh the download list now (otherwise automatic every 3 s)")).clicked() {
+                            refresh = true;
+                        }
+                        if button(ui, p, tr!("Összes folytatása", "Resume all"), Variant::Ghost, any_paused, false).on_hover_text(tr!("Az összes szüneteltetett letöltés folytatása", "Resume all paused downloads")).clicked() {
+                            resume_all = true;
+                        }
+                        if button(ui, p, tr!("Összes szüneteltetése", "Pause all"), Variant::Ghost, any_active, false).on_hover_text(tr!("Az összes aktív letöltés szüneteltetése", "Pause all active downloads")).clicked() {
+                            pause_all = true;
+                        }
+                    });
+                });
+            });
+            let r = ui.available_rect_before_wrap();
+            ui.painter()
+                .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
+            ui.add_space(1.0);
+
+            if shown.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    if !loaded {
+                        ui.add(egui::Spinner::new().size(24.0).color(p.fg));
+                        ui.label(muted(p, tr!("Letöltések betöltése…", "Loading downloads…")));
+                    } else if tasks.is_empty() {
+                        ui.label(RichText::new(tr!("Még nincs letöltés", "No downloads yet")).font(bold(14.0)).color(p.fg));
+                        ui.label(muted(p, tr!("Adj hozzá egy linket vagy magnetet fent, és itt fog megjelenni.", "Add a link or magnet above and it will show up here.")));
+                    } else {
+                        ui.label(RichText::new(tr!("Nincs találat", "No results")).font(bold(14.0)).color(p.fg));
+                        ui.label(muted(p, tr!("Egy letöltés neve sem tartalmazza a keresett szöveget.", "No download name contains the search text.")));
+                    }
+                });
+                ui.add_space(28.0);
+            } else {
+                let n = shown.len();
+                for (i, t) in shown.iter().enumerate() {
+                    let open = self.exp_tasks.contains(&t.id) && t.status != "finished";
+                    if let Some(a) = task_row(ui, p, t, i + 1 == n && !open, open) {
+                        row_act = Some((i, a));
+                    }
+                    if open {
+                        Frame::none().fill(p.faint).inner_margin(Margin::symmetric(24.0, 12.0)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let ch = Chart::new(
+                                tr!("Sebesség", "Speed"),
+                                vec![
+                                    cs(tr!("Letöltés", "Download"), format!("t:{}:down", t.id), p.ok),
+                                    cs(tr!("Feltöltés", "Upload"), format!("t:{}:up", t.id), pal_color(2)),
+                                ],
+                                f_rate,
+                            )
+                            .bare()
+                            .height(90.0);
+                            chart(ui, p, &self.metrics, self.range, &ch);
+                        });
+                        if i + 1 != n {
+                            let r = ui.available_rect_before_wrap();
+                            ui.painter().hline(r.x_range(), r.top() - 0.5, Stroke::new(1.0_f32, p.border));
+                        }
+                    }
+                }
+            }
+        });
+
+        // Executing actions
+        if add_clicked {
+            let uris: Vec<String> = self
+                .links
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !uris.is_empty() {
+                let _ = self.tx.send(Cmd::Add { uris, dest: self.dest.clone() });
+                self.links.clear();
+            }
+        }
+        if refresh {
+            let _ = self.tx.send(Cmd::Refresh);
+            self.last_refresh = Instant::now();
+        }
+        if pause_all {
+            let ids: Vec<String> = tasks.iter().filter(|t| can_pause(&t.status)).map(|t| t.id.clone()).collect();
+            let _ = self.tx.send(Cmd::Pause(ids));
+        }
+        if resume_all {
+            let ids: Vec<String> = tasks.iter().filter(|t| can_resume(&t.status)).map(|t| t.id.clone()).collect();
+            let _ = self.tx.send(Cmd::Resume(ids));
+        }
+        if let Some((i, a)) = row_act {
+            let t = &shown[i];
+            match a {
+                RowAction::Pause => {
+                    let _ = self.tx.send(Cmd::Pause(vec![t.id.clone()]));
+                }
+                RowAction::Resume => {
+                    if can_seed(t) {
+                        self.info(tr!("Seedelés indítása…", "Starting seeding…"));
+                    }
+                    let _ = self.tx.send(Cmd::Resume(vec![t.id.clone()]));
+                }
+                RowAction::Delete => {
+                    self.confirm_delete = Some(DeleteReq { id: t.id.clone(), title: t.title.clone(), files: false });
+                }
+                RowAction::Toggle => {
+                    if !self.exp_tasks.remove(&t.id) {
+                        self.exp_tasks.insert(t.id.clone());
+                    }
+                }
+                RowAction::Folder => match open_folder(&self.smb_host, &host_of(&self.base_url()), &t.dest, &t.title) {
+                    Ok(path) => self.info(trf!("Mappa megnyitva: {}", "Folder opened: {}", path)),
+                    Err(e) => self.error(e),
+                },
+            }
+        }
+    }
+
+    fn ssh_job(&self, command: String, sudo: bool, quiet: bool) -> SshJob {
+        SshJob {
+            host: host_of(&self.base_url()),
+            port: self.ssh_port.trim().parse::<u16>().unwrap_or(22),
+            user: self.user.trim().to_string(),
+            pass: self.pass.clone(),
+            fp: self.cfg.ssh_fp.clone(),
+            command,
+            sudo,
+            quiet,
+        }
+    }
+
+    fn start_ssh(&mut self, command: &str, sudo: bool) {
+        if self.ssh_running {
+            return;
+        }
+        let kind = match command {
+            CMD_DSM_CHECK => SshKind::DsmCheck,
+            CMD_DSM_DOWNLOAD => SshKind::DsmDownload,
+            CMD_DSM_START => SshKind::DsmStart,
+            CMD_PKG_UPGRADE => SshKind::PkgUpgrade,
+            _ => SshKind::Custom,
+        };
+        self.start_ssh_as(kind, command, sudo);
+    }
+
+    fn start_ssh_as(&mut self, kind: SshKind, command: &str, sudo: bool) {
+        if self.ssh_running {
+            return;
+        }
+        self.ssh_kind = kind;
+        self.ssh_run_out.clear();
+        self.ssh_summary = None;
+        self.ssh_running = true;
+        self.ssh_log.push_str(&format!("\n$ {}{}\n", if sudo { "sudo " } else { "" }, command));
+        let job = self.ssh_job(command.to_string(), sudo, false);
+        let _ = self.tx.send(Cmd::Ssh(job));
+    }
+
+    fn start_probe(&mut self, docker: bool, smart: bool) {
+        self.probe_running = true;
+        self.probe_tried = true;
+        self.probe_last = Instant::now();
+        let job = self.ssh_job(format!("sh -c '{}'", probe_script(docker, smart)), true, true);
+        let _ = self.tx.send(Cmd::Ssh(job));
+    }
+
+    fn system_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let Some(s) = self.sys.clone() else {
+            card(ui, p, 20.0, |ui| {
+                ui.label(muted(p, tr!("Adatok betöltése…", "Loading data…")));
+            });
+            return;
+        };
+        let dash = |t: &str| if t.is_empty() { "–".to_string() } else { t.to_string() };
+        card(ui, p, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(RichText::new(tr!("NAS állapota", "NAS status")).font(bold(15.0)).color(p.fg));
+            ui.columns(4, |c| {
+                stat(&mut c[0], p, tr!("Modell", "Model"), &dash(&s.model));
+                stat(&mut c[1], p, tr!("DSM verzió", "DSM version"), &dash(&s.firmware));
+                stat(&mut c[2], p, tr!("Üzemidő", "Uptime"), &dash(&s.uptime));
+                let temp = s.temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "–".into());
+                stat(&mut c[3], p, tr!("Hőmérséklet", "Temperature"), &temp);
+            });
+            if let Some(cpu) = s.cpu {
+                meter(ui, p, tr!("Processzor", "Processor"), cpu / 100.0, &format!("{:.0}%", cpu));
+            }
+            if let Some(m) = s.mem {
+                let total = s.ram_mb.map(|mb| format!(" · {}", fmt_bytes(mb * 1024 * 1024))).unwrap_or_default();
+                meter(ui, p, tr!("Memória", "Memory"), m / 100.0, &format!("{:.0}%{}", m, total));
+            }
+            if let Some(sw) = s.swap {
+                meter(ui, p, "Swap", sw / 100.0, &format!("{:.0}%", sw));
+            }
+            if s.rx > 0 || s.tx > 0 || s.cpu.is_some() {
+                let mut line = trf!("Hálózat: ↓ {}/s   ↑ {}/s", "Network: ↓ {}/s   ↑ {}/s", fmt_bytes(s.rx), fmt_bytes(s.tx));
+                if let (Some(r), Some(w)) = (s.disk_r, s.disk_w) {
+                    line += &trf!("   ·   Lemez: olvasás {}/s   írás {}/s", "   ·   Disk: read {}/s   write {}/s", fmt_bytes(r), fmt_bytes(w));
+                }
+                if let Some((a, b, c)) = s.load {
+                    line += &trf!("   ·   Terhelés: {:.2} / {:.2} / {:.2}", "   ·   Load: {:.2} / {:.2} / {:.2}", a, b, c);
+                }
+                ui.label(muted(p, line));
+            }
+        });
+
+        // ── History: a chart for every metric
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("Előzmények", "History")).font(bold(15.0)).color(p.fg));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| range_picker(ui, &mut self.range));
+        });
+        {
+            let (blue, purple, amber, orange, teal) = (pal_color(0), pal_color(3), pal_color(2), pal_color(8), pal_color(9));
+            let mut temp_series = vec![cs(tr!("Rendszer", "System"), "temp", pal_color(4))];
+            for (i, d) in s.disks.iter().enumerate() {
+                temp_series.push(cs(&d.name, format!("dt:{}", d.name), pal_color(i)));
+            }
+            let vol_series: Vec<ChartSeries> = s
+                .volumes
+                .iter()
+                .enumerate()
+                .map(|(i, v)| cs(&v.name, format!("vol:{}", v.name), pal_color(i)))
+                .collect();
+            let charts = vec![
+                Chart::new(tr!("Processzor", "Processor"), vec![cs(tr!("Processzor", "Processor"), "cpu", blue)], f_pct).max(100.0).sub(tr!("A NAS teljes CPU-használata", "Total CPU usage of the NAS")),
+                Chart::new(tr!("Memória", "Memory"), vec![cs(tr!("Memória", "Memory"), "mem", purple), cs("Swap", "swap", amber)], f_pct)
+                    .max(100.0)
+                    .sub(tr!("Valós memóriahasználat és swap", "Real memory usage and swap")),
+                Chart::new(tr!("Hálózat", "Network"), vec![cs(tr!("Letöltés", "Download"), "rx", p.ok), cs(tr!("Feltöltés", "Upload"), "tx", amber)], f_rate).sub(tr!("A NAS forgalma", "NAS traffic")),
+                Chart::new(tr!("Lemez I/O", "Disk I/O"), vec![cs(tr!("Olvasás", "Read"), "dio:r", blue), cs(tr!("Írás", "Write"), "dio:w", orange)], f_rate).sub(tr!("Az összes lemez átviteli sebessége", "Transfer rate of all disks")),
+                Chart::new(tr!("Lemez kihasználtság", "Disk utilization"), vec![cs(tr!("Kihasználtság", "Utilization"), "dio:util", teal)], f_pct).max(100.0),
+                Chart::new(
+                    tr!("Terhelés (load average)", "Load (load average)"),
+                    vec![cs(tr!("1 perc", "1 min"), "load:1", blue), cs(tr!("5 perc", "5 min"), "load:5", purple), cs(tr!("15 perc", "15 min"), "load:15", amber)],
+                    f_load,
+                ),
+                Chart::new(tr!("Hőmérséklet", "Temperature"), temp_series, f_temp).sub(tr!("Rendszer és lemezek", "System and disks")),
+                Chart::new(tr!("Kötethasználat", "Volume usage"), vol_series, f_pct).max(100.0).sub(tr!("Foglalt hely a köteteken", "Used space on volumes")),
+            ];
+            chart_grid(ui, p, &self.metrics, self.range, "sys", charts);
+        }
+
+        if !s.volumes.is_empty() || !s.disks.is_empty() {
+            ui.add_space(8.0);
+            card(ui, p, 16.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new(tr!("Tárhely és lemezek", "Storage and disks")).font(bold(15.0)).color(p.fg));
+                for v in &s.volumes {
+                    let frac = if v.total > 0 { v.used as f32 / v.total as f32 } else { 0.0 };
+                    meter(
+                        ui,
+                        p,
+                        &v.name,
+                        frac,
+                        &format!("{} / {} · {}", fmt_bytes(v.used), fmt_bytes(v.total), v.status),
+                    );
+                }
+                for d in &s.disks {
+                    let temp = d.temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "–".into());
+                    ui.label(muted(p, format!("{}  {}  ·  {}  ·  {}", d.name, d.model, temp, d.status)));
+                }
+            });
+        }
+        ui.add_space(8.0);
+        self.probe_ui(ui, p);
+        if !s.warnings.is_empty() {
+            ui.add_space(8.0);
+            card(ui, p, 16.0, |ui| {
+                for w in &s.warnings {
+                    ui.label(RichText::new(w).size(13.0).color(p.destructive));
+                }
+            });
+        }
+    }
+
+    fn probe_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let probe = self.probe.clone();
+        let err = self.probe_err.clone();
+        let running = self.probe_running;
+        let busy = self.ssh_running;
+        let op_running = busy && self.ssh_kind == SshKind::Container;
+        let mut reload = false;
+        let mut act: Option<(ContOp, String)> = None;
+
+        // ── Header: status, refresh, Auto
+        card(ui, p, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(tr!("Konténerek és S.M.A.R.T.", "Containers and S.M.A.R.T.")).font(bold(15.0)).color(p.fg));
+                    let sub = if running {
+                        tr!("Lekérdezés SSH-n keresztül…", "Querying over SSH…").to_string()
+                    } else if self.probe_at.is_empty() {
+                        tr!("SSH-n keresztül (Docker és smartctl)", "Over SSH (Docker and smartctl)").to_string()
+                    } else {
+                        trf!("Utoljára frissítve: {}", "Last updated: {}", self.probe_at)
+                    };
+                    ui.label(muted(p, sub));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, p, tr!("Frissítés", "Refresh"), Variant::Outline, !running, false)
+                        .on_hover_text(tr!("Konténerek és lemezek (S.M.A.R.T.) lekérdezése a NAS-ról SSH-n keresztül", "Query containers and disks (S.M.A.R.T.) from the NAS over SSH"))
+                        .clicked()
+                    {
+                        reload = true;
+                    }
+                    ui.checkbox(&mut self.probe_auto, RichText::new(tr!("Auto (15 mp)", "Auto (15 s)")).size(13.0))
+                        .on_hover_text(tr!("A konténerek adatait 15 másodpercenként újra lekérdezi (a grafikonokhoz). Minden lekérdezés egy SSH-belépés a NAS naplójában. A lemezeket (S.M.A.R.T.) nem ébreszti fel, azok csak a kézi frissítéskor frissülnek.", "Re-queries container data every 15 seconds (for the charts). Each query is one SSH login in the NAS log. Disks (S.M.A.R.T.) are not woken up; they only refresh on manual refresh."));
+                });
+            });
+            if let Some(e) = &err {
+                ui.label(RichText::new(e).size(13.0).color(p.destructive));
+            }
+            if let Some(pr) = &probe {
+                for n in &pr.notes {
+                    ui.label(RichText::new(n).size(13.0).color(p.destructive));
+                }
+            }
+            if op_running {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(16.0).color(p.fg));
+                    ui.label(muted(p, trf!("Fut: {}… (a kimenet a Karbantartás fülön is látszik)", "Running: {}… (the output is also visible on the Maintenance tab)", self.cont_label)));
+                });
+            }
+            if let Some(sm) = &self.cont_summary {
+                summary_box(ui, p, sm);
+            }
+            if probe.is_none() && running {
+                ui.add(egui::Spinner::new().size(20.0).color(p.fg));
+            }
+        });
+
+        let Some(pr) = &probe else {
+            if reload && !self.probe_running {
+                self.start_probe(true, true);
+            }
+            return;
+        };
+
+        // ── Docker summary charts
+        let live: Vec<&ContainerInfo> = pr.containers.iter().filter(|c| c.running).collect();
+        if !live.is_empty() {
+            ui.add_space(8.0);
+            let per = |what: &str| -> Vec<ChartSeries> {
+                live.iter().map(|c| cs(&c.name, ck(&c.name, what), name_color(&c.name))).collect()
+            };
+            let (blue, orange) = (pal_color(0), pal_color(8));
+            let charts = vec![
+                Chart::new("Docker – CPU", per("cpu"), f_pct_auto).stacked().sub(tr!("Konténerenként, halmozva", "Per container, stacked")),
+                Chart::new(tr!("Docker – memória", "Docker – memory"), per("mem"), f_bytes).stacked().sub(tr!("Konténerenként, halmozva", "Per container, stacked")),
+                Chart::new(tr!("Docker – hálózat", "Docker – network"), vec![cs(tr!("Letöltés", "Download"), "docker:rx", p.ok), cs(tr!("Feltöltés", "Upload"), "docker:tx", pal_color(2))], f_rate)
+                    .sub(tr!("Az összes konténer forgalma", "Traffic of all containers")),
+                Chart::new(tr!("Docker – lemez I/O", "Docker – disk I/O"), vec![cs(tr!("Olvasás", "Read"), "docker:br", blue), cs(tr!("Írás", "Write"), "docker:bw", orange)], f_rate)
+                    .sub(tr!("Az összes konténer blokk I/O-ja", "Block I/O of all containers")),
+            ];
+            chart_grid(ui, p, &self.metrics, self.range, "docker", charts);
+        }
+
+        // ── Containers: rows with buttons, details and charts when expanded
+        if !pr.containers.is_empty() {
+            ui.add_space(8.0);
+            card(ui, p, 0.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                Frame::none().inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(trf!("Konténerek ({})", "Containers ({})", pr.containers.len())).font(bold(15.0)).color(p.fg));
+                        ui.label(muted(p, tr!("Kattints egy sorra a részletekért és grafikonokért.", "Click a row for details and charts.")));
+                    });
+                });
+                let r = ui.available_rect_before_wrap();
+                ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
+                ui.add_space(1.0);
+                for c in &pr.containers {
+                    let open = self.expanded.contains(&c.name);
+                    match container_row(ui, p, c, open, busy) {
+                        Some(ContAct::Toggle) => {
+                            if open {
+                                self.expanded.remove(&c.name);
+                            } else {
+                                self.expanded.insert(c.name.clone());
+                            }
+                        }
+                        Some(ContAct::Op(op)) => act = Some((op, c.name.clone())),
+                        None => {}
+                    }
+                    if open {
+                        container_detail(ui, p, &self.metrics, self.range, c);
+                    }
+                }
+            });
+        }
+
+        // ── S.M.A.R.T.
+        if !pr.smart.is_empty() {
+            ui.add_space(8.0);
+            card(ui, p, 16.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let head = |ui: &mut Ui, t: &str| {
+                    ui.label(RichText::new(t).font(bold(12.5)).color(p.muted_fg));
+                };
+                ui.label(RichText::new("S.M.A.R.T.").font(bold(15.0)).color(p.fg));
+                egui::ScrollArea::horizontal().id_source("smart_scroll").show(ui, |ui| {
+                    egui::Grid::new("smart_grid").num_columns(8).spacing([22.0, 8.0]).striped(true).show(ui, |ui| {
+                        for h in [tr!("Eszköz", "Device"), tr!("Modell", "Model"), tr!("Kapacitás", "Capacity"), tr!("Állapot", "Status"), tr!("Típus", "Type"), tr!("Üzemidő", "Uptime"), tr!("Ciklusok", "Cycles"), tr!("Hőmérséklet", "Temperature")] {
+                            head(ui, h);
+                        }
+                        ui.end_row();
+                        for d in &pr.smart {
+                            ui.label(RichText::new(&d.dev).font(bold(13.0)).color(p.fg));
+                            ui.label(RichText::new(&d.model).size(13.0).color(p.fg));
+                            ui.label(RichText::new(&d.capacity).size(13.0).color(p.fg));
+                            let good = matches!(d.health.to_uppercase().as_str(), "PASSED" | "OK");
+                            let hc = if d.health.is_empty() { p.muted_fg } else if good { p.ok } else { p.destructive };
+                            ui.label(RichText::new(if d.health.is_empty() { "–" } else { &d.health }).font(bold(12.5)).color(hc));
+                            ui.label(RichText::new(&d.kind).size(12.5).color(p.muted_fg));
+                            let po = d
+                                .power_on
+                                .map(|h| trf!("{} óra ({} nap)", "{} h ({} days)", h, h / 24))
+                                .unwrap_or_else(|| "–".into());
+                            ui.label(RichText::new(po).size(13.0).color(p.fg));
+                            ui.label(RichText::new(d.cycles.map(|c| c.to_string()).unwrap_or_else(|| "–".into())).size(13.0).color(p.fg));
+                            ui.label(RichText::new(d.temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "–".into())).size(13.0).color(p.fg));
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        }
+
+        if reload && !self.probe_running {
+            self.start_probe(true, true);
+        }
+        if let Some((op, name)) = act {
+            if op == ContOp::Start {
+                self.run_container_op(op, &name);
+            } else {
+                self.confirm_cont = Some((op, name));
+            }
+        }
+    }
+
+    fn maintenance_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let mut run: Option<(String, bool)> = None;
+        let mut ask_upgrade = false;
+        let busy = self.ssh_running;
+        card(ui, p, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(tr!("Frissítés SSH-n keresztül", "Update over SSH")).font(bold(15.0)).color(p.fg));
+            ui.label(muted(
+                p,
+                tr!("A DSM-bejelentkezés adataival csatlakozik. A DSM-ben be kell kapcsolni az SSH-t (Vezérlőpult → Terminál és SNMP), és a fióknak adminisztrátornak kell lennie.", "It connects with your DSM sign-in credentials. SSH must be enabled in DSM (Control Panel → Terminal & SNMP) and the account must be an administrator."),
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, p, tr!("DSM-frissítés keresése", "Check for DSM update"), Variant::Outline, !busy, false).on_hover_text(tr!("Megnézi, van-e újabb DSM-verzió (synoupgrade --check). Nem telepít semmit.", "Checks whether a newer DSM version is available (synoupgrade --check). Installs nothing.")).clicked() {
+                    run = Some((CMD_DSM_CHECK.into(), true));
+                }
+                if button(ui, p, tr!("DSM-frissítés letöltése", "Download DSM update"), Variant::Outline, !busy, false).on_hover_text(tr!("Letölti a legújabb DSM-frissítést a NAS-ra, de még nem telepíti (synoupgrade --download).", "Downloads the latest DSM update to the NAS without installing it (synoupgrade --download).")).clicked() {
+                    run = Some((CMD_DSM_DOWNLOAD.into(), true));
+                }
+                if button(ui, p, tr!("Csomagok frissítése", "Update packages"), Variant::Outline, !busy, false).on_hover_text(tr!("Frissíti az összes telepített csomagot (synopkg upgradeall). Egyes csomagok rövid időre újraindulhatnak.", "Updates all installed packages (synopkg upgradeall). Some packages may restart briefly.")).clicked() {
+                    run = Some((CMD_PKG_UPGRADE.into(), true));
+                }
+                if button(ui, p, tr!("DSM telepítése…", "Install DSM…"), Variant::Destructive, !busy, false).on_hover_text(tr!("A letöltött DSM-frissítést telepíti (synoupgrade --start). A NAS újraindulhat, a letöltések megszakadnak.", "Installs the downloaded DSM update (synoupgrade --start). The NAS may restart and downloads will be interrupted.")).clicked() {
+                    ask_upgrade = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.ssh_cmd)
+                        .hint_text(tr!("Egyéni parancs, pl. uptime", "Custom command, e.g. uptime"))
+                        .desired_width(380.0)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                ui.checkbox(&mut self.ssh_sudo, RichText::new("sudo").size(13.0))
+                    .on_hover_text(tr!("A parancs rendszergazdai joggal fut (a DSM-jelszavaddal)", "The command runs with administrator rights (using your DSM password)"));
+                let has = !self.ssh_cmd.trim().is_empty();
+                if button(ui, p, tr!("Futtatás", "Run"), Variant::Primary, has && !busy, false).on_hover_text(tr!("Az egyéni parancs futtatása a NAS-on SSH-n keresztül", "Run the custom command on the NAS over SSH")).clicked() {
+                    run = Some((self.ssh_cmd.trim().to_string(), self.ssh_sudo));
+                }
+            });
+            if busy {
+                ui.label(muted(p, tr!("Fut…", "Running…")));
+            }
+            if let Some(sm) = &self.ssh_summary {
+                summary_box(ui, p, sm);
+            }
+            ui.label(muted(p, tr!("Nyers kimenet", "Raw output")));
+            Frame::none()
+                .fill(p.faint)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let txt = if self.ssh_log.is_empty() { tr!("A parancsok kimenete itt jelenik meg.", "Command output will appear here.") } else { &self.ssh_log };
+                            ui.add(egui::Label::new(RichText::new(txt).monospace().size(12.5).color(p.fg)).wrap(true));
+                        });
+                });
+        });
+        if ask_upgrade {
+            self.confirm_upgrade = true;
+        }
+        if let Some((c, sudo)) = run {
+            self.start_ssh(&c, sudo);
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some(mut req) = self.confirm_delete.clone() else { return };
+        let (mut confirm, mut cancel) = (false, false);
+        let esc = modal(ctx, p, self.dark, "del", |ui| {
+            ui.label(RichText::new(tr!("Törlöd a letöltést?", "Delete the download?")).font(bold(16.0)).color(p.fg));
+            ui.add(egui::Label::new(muted(p, format!("„{}”", req.title))).wrap(true));
+            ui.add_space(6.0);
+            ui.radio_value(&mut req.files, false, RichText::new(tr!("Csak a feladat", "Task only")).size(14.0));
+            ui.add(egui::Label::new(muted(p, tr!("Eltűnik a Download Station listájából, a letöltött fájlok a NAS-on maradnak.", "It disappears from the Download Station list; downloaded files stay on the NAS."))).wrap(true));
+            ui.add_space(4.0);
+            ui.radio_value(&mut req.files, true, RichText::new(tr!("A feladat és a letöltött fájlok", "The task and downloaded files")).size(14.0));
+            ui.add(egui::Label::new(muted(p, tr!("A fájlok is törlődnek a NAS-ról. Ez nem visszavonható.", "The files are also deleted from the NAS. This cannot be undone."))).wrap(true));
+            ui.add_space(12.0);
+            // Fixed-height row: otherwise `with_layout` would take up the whole window height
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                let label = if req.files { tr!("Törlés fájlokkal", "Delete with files") } else { tr!("Feladat törlése", "Delete task") };
+                if button(ui, p, label, Variant::Destructive, true, false).clicked() {
+                    confirm = true;
+                }
+                if button(ui, p, tr!("Mégse", "Cancel"), Variant::Outline, true, false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if confirm {
+            let _ = self.tx.send(Cmd::Delete { ids: vec![req.id], files: req.files });
+            self.confirm_delete = None;
+        } else if cancel || esc {
+            self.confirm_delete = None;
+        } else {
+            self.confirm_delete = Some(req);
+        }
+    }
+
+    fn cont_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some((op, name)) = self.confirm_cont.clone() else { return };
+        let (mut confirm, mut cancel) = (false, false);
+        let esc = modal(ctx, p, self.dark, "cont", |ui| {
+            ui.label(RichText::new(format!("{}: {}?", op.label(), name)).font(bold(16.0)).color(p.fg));
+            let text = match op {
+                ContOp::Stop => tr!("A konténer leáll, a benne futó szolgáltatás addig nem lesz elérhető.", "The container will stop and its service will be unavailable until it is started again."),
+                ContOp::Restart => tr!("A konténer újraindul, rövid időre elérhetetlen lesz.", "The container will restart and be unavailable for a short time."),
+                ContOp::Update => tr!("Lefut a docker compose pull és up -d ennek a projektnek a szolgáltatásán: ha van újabb image, letölti, és újra létrehozza a konténert (a köteteken lévő adatok megmaradnak). Ez rövid leállással jár.", "Runs docker compose pull and up -d for this project's service: if a newer image exists it is downloaded and the container is recreated (data on volumes is kept). This causes a short downtime."),
+                ContOp::Start => "",
+            };
+            ui.add(egui::Label::new(muted(p, text)).wrap(true));
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                let v = if op == ContOp::Update { Variant::Primary } else { Variant::Destructive };
+                if button(ui, p, op.label(), v, !self.ssh_running, false).clicked() {
+                    confirm = true;
+                }
+                if button(ui, p, tr!("Mégse", "Cancel"), Variant::Outline, true, false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if confirm {
+            self.confirm_cont = None;
+            self.run_container_op(op, &name);
+        } else if cancel || esc {
+            self.confirm_cont = None;
+        }
+    }
+
+    fn upgrade_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        if !self.confirm_upgrade {
+            return;
+        }
+        let (mut confirm, mut cancel) = (false, false);
+        let esc = modal(ctx, p, self.dark, "upg", |ui| {
+            ui.label(RichText::new(tr!("Telepíted a DSM-frissítést?", "Install the DSM update?")).font(bold(16.0)).color(p.fg));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    trf!(
+                        "Futtatandó parancs: sudo {}\nA NAS újraindulhat, a futó letöltések megszakadnak. Előtte érdemes a „DSM-frissítés letöltése” gombbal letölteni a frissítést.", "Command to run: sudo {}\nThe NAS may restart and running downloads will be interrupted. It is worth downloading the update first with the “Download DSM update” button.",
+                        CMD_DSM_START
+                    ),
+                ))
+                .wrap(true),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, p, tr!("Telepítés", "Install"), Variant::Destructive, true, false).clicked() {
+                    confirm = true;
+                }
+                if button(ui, p, tr!("Mégse", "Cancel"), Variant::Outline, true, false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if confirm {
+            self.confirm_upgrade = false;
+            self.start_ssh(CMD_DSM_START, true);
+        } else if cancel || esc {
+            self.confirm_upgrade = false;
+        }
+    }
+}
+
+/// Common modal window: dimmed backdrop + centered card. True if Escape was pressed.
+fn modal(ctx: &egui::Context, p: &Pal, dark: bool, key: &str, add: impl FnOnce(&mut Ui)) -> bool {
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new((key, "scrim")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_rect(screen, Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(if dark { 150 } else { 90 }));
+        });
+    // IMPORTANT: egui doesn't allow clicks on the Tooltip layer, so Foreground is needed
+    egui::Area::new(Id::new((key, "dialog")))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            Frame::none()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(20.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: vec2(0.0, 8.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(70),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    add(ui);
+                });
+        });
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+// ───────────────────────── Time series and charts ─────────────────────────
+
+/// Seconds of history we keep (the largest selectable time range)
+const HIST_MAX: f32 = 3600.0;
+
+#[derive(Clone, Copy)]
+struct Pt {
+    t: Instant,
+    wall: chrono::DateTime<chrono::Local>,
+    v: f32,
+}
+
+/// Named time series (key → samples). Every chart is drawn from this.
+#[derive(Default)]
+struct Metrics {
+    map: HashMap<String, VecDeque<Pt>>,
+    stamp: Option<(Instant, chrono::DateTime<chrono::Local>)>,
+}
+
+impl Metrics {
+    /// New measurement round: the following `put` calls all get the same timestamp
+    fn begin(&mut self) {
+        self.stamp = Some((Instant::now(), chrono::Local::now()));
+    }
+
+    fn put(&mut self, key: &str, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        let (t, wall) = self.stamp.unwrap_or_else(|| (Instant::now(), chrono::Local::now()));
+        let q = self.map.entry(key.to_string()).or_default();
+        q.push_back(Pt { t, wall, v });
+        while q.front().map_or(false, |x| t.duration_since(x.t).as_secs_f32() > HIST_MAX + 60.0) {
+            q.pop_front();
+        }
+    }
+
+    /// Drops series that no longer update (e.g. removed container, finished download)
+    fn gc(&mut self) {
+        let now = Instant::now();
+        self.map
+            .retain(|_, q| q.back().map_or(false, |x| now.duration_since(x.t).as_secs_f32() <= HIST_MAX));
+    }
+
+    fn get(&self, key: &str) -> Option<&VecDeque<Pt>> {
+        self.map.get(key)
+    }
+}
+
+/// Key of a container's time series
+fn ck(name: &str, what: &str) -> String {
+    format!("c:{}:{}", name, what)
+}
+
+type Fmt = fn(f32) -> String;
+
+fn f_pct(v: f32) -> String {
+    format!("{:.0}%", v)
+}
+fn f_pct_auto(v: f32) -> String {
+    if v >= 10.0 {
+        format!("{:.0}%", v)
+    } else if v >= 1.0 {
+        format!("{:.1}%", v)
+    } else {
+        format!("{:.2}%", v)
+    }
+}
+fn f_rate(v: f32) -> String {
+    format!("{}/s", fmt_bytes(v.max(0.0) as u64))
+}
+fn f_bytes(v: f32) -> String {
+    fmt_bytes(v.max(0.0) as u64)
+}
+fn f_temp(v: f32) -> String {
+    format!("{:.0} °C", v)
+}
+fn f_load(v: f32) -> String {
+    format!("{:.2}", v)
+}
+
+const PALETTE: [(u8, u8, u8); 12] = [
+    (59, 130, 246),
+    (34, 197, 94),
+    (245, 158, 11),
+    (168, 85, 247),
+    (239, 68, 68),
+    (6, 182, 212),
+    (236, 72, 153),
+    (132, 204, 22),
+    (249, 115, 22),
+    (20, 184, 166),
+    (99, 102, 241),
+    (234, 179, 8),
+];
+
+fn pal_color(i: usize) -> Color32 {
+    let (r, g, b) = PALETTE[i % PALETTE.len()];
+    Color32::from_rgb(r, g, b)
+}
+
+/// Stable color from a name (a container always keeps the same color)
+fn name_color(name: &str) -> Color32 {
+    let mut h: u32 = 2166136261;
+    for b in name.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    pal_color(h as usize)
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+struct ChartSeries {
+    name: String,
+    key: String,
+    color: Color32,
+}
+
+fn cs(name: &str, key: impl Into<String>, color: Color32) -> ChartSeries {
+    ChartSeries { name: name.to_string(), key: key.into(), color }
+}
+
+struct Chart {
+    title: String,
+    sub: String,
+    series: Vec<ChartSeries>,
+    fmt: Fmt,
+    fixed_max: Option<f32>,
+    stacked: bool,
+    height: f32,
+    /// Without a card (for embedded use)
+    bare: bool,
+}
+
+impl Chart {
+    fn new(title: &str, series: Vec<ChartSeries>, fmt: Fmt) -> Self {
+        Chart {
+            title: title.to_string(),
+            sub: String::new(),
+            series,
+            fmt,
+            fixed_max: None,
+            stacked: false,
+            height: 120.0,
+            bare: false,
+        }
+    }
+    fn max(mut self, v: f32) -> Self {
+        self.fixed_max = Some(v);
+        self
+    }
+    fn sub(mut self, s: &str) -> Self {
+        self.sub = s.to_string();
+        self
+    }
+    fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
+    }
+    fn height(mut self, h: f32) -> Self {
+        self.height = h;
+        self
+    }
+    fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LPt {
+    t: Instant,
+    wall: chrono::DateTime<chrono::Local>,
+    v: f32,
+    base: f32,
+}
+
+struct Line {
+    name: String,
+    color: Color32,
+    pts: Vec<LPt>,
+}
+
+fn dt_secs(a: Instant, b: Instant) -> f32 {
+    if a > b { a.duration_since(b) } else { b.duration_since(a) }.as_secs_f32()
+}
+
+/// Rounded-up "nice" upper bound for the vertical axis
+fn nice_ceil(v: f32) -> f32 {
+    if !(v > 0.0) {
+        return 1.0;
+    }
+    let e = 10f32.powf(v.log10().floor());
+    let f = v / e;
+    let n = if f <= 1.0 {
+        1.0
+    } else if f <= 2.0 {
+        2.0
+    } else if f <= 2.5 {
+        2.5
+    } else if f <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    n * e
+}
+
+fn build_lines(m: &Metrics, c: &Chart) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    for s in &c.series {
+        if let Some(q) = m.get(&s.key) {
+            lines.push(Line {
+                name: s.name.clone(),
+                color: s.color,
+                pts: q.iter().map(|p| LPt { t: p.t, wall: p.wall, v: p.v, base: 0.0 }).collect(),
+            });
+        }
+    }
+    if c.stacked && lines.len() > 1 {
+        // For stacking, align the series to common timestamps
+        let mut times: BTreeMap<Instant, chrono::DateTime<chrono::Local>> = BTreeMap::new();
+        for l in &lines {
+            for p in &l.pts {
+                times.entry(p.t).or_insert(p.wall);
+            }
+        }
+        let mut cum: BTreeMap<Instant, f32> = times.keys().map(|t| (*t, 0.0)).collect();
+        for l in lines.iter_mut() {
+            let by_t: HashMap<Instant, f32> = l.pts.iter().map(|p| (p.t, p.v)).collect();
+            let mut out = Vec::with_capacity(times.len());
+            for (t, wall) in &times {
+                let v = by_t.get(t).copied().unwrap_or(0.0);
+                let base = cum.get(t).copied().unwrap_or(0.0);
+                out.push(LPt { t: *t, wall: *wall, v, base });
+                cum.insert(*t, base + v);
+            }
+            l.pts = out;
+        }
+    }
+    lines
+}
+
+fn area_mesh(top: &[egui::Pos2], bot: &[egui::Pos2], c_top: Color32, c_bot: Color32) -> Shape {
+    let mut mesh = egui::epaint::Mesh::default();
+    for i in 0..top.len() {
+        mesh.colored_vertex(top[i], c_top);
+        mesh.colored_vertex(bot[i], c_bot);
+    }
+    for i in 0..top.len().saturating_sub(1) {
+        let a = (2 * i) as u32;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    Shape::mesh(mesh)
+}
+
+/// Custom tooltip: appears right next to the mouse cursor (flips over at the screen edge)
+fn draw_tooltip(ctx: &egui::Context, p: &Pal, at: egui::Pos2, head: &str, rows: &[(Color32, String, String)]) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("chart_tooltip"));
+    let painter = ctx.layer_painter(layer);
+    let normal = FontId::new(12.5, FontFamily::Proportional);
+    let strong = bold(12.5);
+    let head_g = painter.layout_no_wrap(head.to_string(), strong.clone(), p.fg);
+    let mut w = head_g.size().x;
+    let mut glyphs = Vec::new();
+    for (col, name, val) in rows {
+        let a = painter.layout_no_wrap(format!("{}: ", name), normal.clone(), p.muted_fg);
+        let b = painter.layout_no_wrap(val.clone(), strong.clone(), p.fg);
+        w = w.max(14.0 + a.size().x + b.size().x);
+        glyphs.push((*col, a, b));
+    }
+    let (pad, row_h) = (9.0, 17.0);
+    let size = vec2(
+        w + 2.0 * pad,
+        2.0 * pad + head_g.size().y + if rows.is_empty() { 0.0 } else { 4.0 } + row_h * rows.len() as f32,
+    );
+    let screen = ctx.screen_rect();
+    let mut pos = at + vec2(14.0, 16.0);
+    if pos.x + size.x > screen.right() - 4.0 {
+        pos.x = at.x - 14.0 - size.x;
+    }
+    if pos.y + size.y > screen.bottom() - 4.0 {
+        pos.y = at.y - 12.0 - size.y;
+    }
+    pos.x = pos.x.max(4.0);
+    pos.y = pos.y.max(4.0);
+    let r = Rect::from_min_size(pos, size);
+    painter.rect(r, Rounding::same(8.0), p.card, Stroke::new(1.0_f32, p.border));
+    painter.galley(r.min + vec2(pad, pad), head_g.clone(), p.fg);
+    let mut y = r.top() + pad + head_g.size().y + 4.0;
+    for (col, a, b) in glyphs {
+        painter.circle_filled(pos2(r.left() + pad + 4.0, y + row_h / 2.0), 3.5, col);
+        let ax = r.left() + pad + 14.0;
+        painter.galley(pos2(ax, y + (row_h - a.size().y) / 2.0), a.clone(), p.muted_fg);
+        painter.galley(pos2(ax + a.size().x, y + (row_h - b.size().y) / 2.0), b, p.fg);
+        y += row_h;
+    }
+}
+
+/// A chart (area + line). When hovering with the mouse, the values of the nearest sample
+/// appear right next to the cursor.
+fn chart(ui: &mut Ui, p: &Pal, m: &Metrics, range: f32, c: &Chart) {
+    chart_sized(ui, p, m, range, c, 0.0);
+}
+
+/// Like `chart`, but with content at least `min_h` tall; returns the natural height
+fn chart_sized(ui: &mut Ui, p: &Pal, m: &Metrics, range: f32, c: &Chart, min_h: f32) -> f32 {
+    let lines = build_lines(m, c);
+    if c.bare {
+        chart_body(ui, p, range, c, &lines, min_h)
+    } else {
+        card(ui, p, 14.0, |ui| chart_body(ui, p, range, c, &lines, min_h))
+    }
+}
+
+fn chart_body(ui: &mut Ui, p: &Pal, range: f32, c: &Chart, lines: &[Line], min_h: f32) -> f32 {
+    let now = Instant::now();
+    let now_wall = chrono::Local::now();
+    let range = range.max(30.0);
+    let age_of = |t: Instant| now.duration_since(t).as_secs_f32();
+    ui.spacing_mut().item_spacing.y = 6.0;
+
+    // Header: title + current value(s)
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(&c.title).font(bold(14.0)).color(p.fg));
+            if !c.sub.is_empty() {
+                ui.label(RichText::new(&c.sub).size(12.0).color(p.muted_fg));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let fresh: Vec<(&Line, f32)> = lines
+                .iter()
+                .filter_map(|l| l.pts.last().filter(|q| age_of(q.t) <= 180.0).map(|q| (l, q.v)))
+                .collect();
+            let txt = if fresh.is_empty() {
+                String::new()
+            } else if c.stacked {
+                trf!("Összesen {}", "Total {}", (c.fmt)(fresh.iter().map(|x| x.1).sum()))
+            } else if fresh.len() <= 2 {
+                fresh
+                    .iter()
+                    .map(|(l, v)| {
+                        if c.series.len() == 1 { (c.fmt)(*v) } else { format!("{} {}", l.name, (c.fmt)(*v)) }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("   ")
+            } else {
+                String::new()
+            };
+            if !txt.is_empty() {
+                ui.label(RichText::new(txt).font(bold(13.5)).color(p.fg));
+            }
+        });
+    });
+
+    // Plot area
+    let (gutter_l, gutter_b) = (64.0, 16.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), c.height), Sense::hover());
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + gutter_l, rect.top() + 6.0),
+        pos2(rect.right() - 4.0, rect.bottom() - gutter_b),
+    );
+    let in_view = ui.is_rect_visible(rect);
+    if in_view {
+        let painter = ui.painter().with_clip_rect(rect);
+        let small = FontId::new(11.0, FontFamily::Proportional);
+
+        let data_max = lines
+            .iter()
+            .flat_map(|l| l.pts.iter().filter(|q| age_of(q.t) <= range).map(|q| q.v + q.base))
+            .fold(0.0f32, f32::max);
+        let maxv = c.fixed_max.unwrap_or_else(|| nice_ceil(data_max * 1.1));
+        let pos = |t: Instant, v: f32| -> egui::Pos2 {
+            pos2(
+                plot.right() - plot.width() * (age_of(t) / range).clamp(0.0, 1.0),
+                plot.bottom() - plot.height() * (v / maxv).clamp(0.0, 1.0),
+            )
+        };
+
+        // Grid and vertical axis labels
+        for (i, f) in [0.0f32, 0.5, 1.0].iter().enumerate() {
+            let y = plot.bottom() - plot.height() * f;
+            let col = if i == 0 { p.border } else { p.border.gamma_multiply(0.6) };
+            painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, col));
+            painter.text(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, (c.fmt)(maxv * f), small.clone(), p.muted_fg);
+        }
+        // Horizontal axis: timestamps
+        let tfmt = if range <= 400.0 { "%H:%M:%S" } else { "%H:%M" };
+        for i in 0..=4 {
+            let f = i as f32 / 4.0;
+            let w = now_wall - chrono::Duration::milliseconds((range * (1.0 - f) * 1000.0) as i64);
+            let (al, x) = match i {
+                0 => (Align2::LEFT_TOP, plot.left()),
+                4 => (Align2::RIGHT_TOP, plot.right()),
+                _ => (Align2::CENTER_TOP, plot.left() + plot.width() * f),
+            };
+            painter.text(pos2(x, plot.bottom() + 3.0), al, w.format(tfmt).to_string(), small.clone(), p.muted_fg);
+        }
+
+        // Data series
+        let mut any = false;
+        for l in lines {
+            let vis: Vec<&LPt> = l.pts.iter().filter(|q| age_of(q.t) <= range).collect();
+            let top: Vec<egui::Pos2> = vis.iter().map(|q| pos(q.t, q.v + q.base)).collect();
+            let bot: Vec<egui::Pos2> = vis.iter().map(|q| pos(q.t, q.base)).collect();
+            if top.len() >= 2 {
+                any = true;
+                let (a_top, a_bot) = if c.stacked { (200, 150) } else { (95, 6) };
+                painter.add(area_mesh(&top, &bot, with_alpha(l.color, a_top), with_alpha(l.color, a_bot)));
+                painter.add(Shape::line(top, Stroke::new(1.5_f32, l.color)));
+            } else if top.len() == 1 {
+                any = true;
+                painter.circle_filled(top[0], 2.5, l.color);
+            }
+        }
+        if !any {
+            painter.text(plot.center(), Align2::CENTER_CENTER, tr!("Még nincs adat", "No data yet"), FontId::new(12.5, FontFamily::Proportional), p.muted_fg);
+        }
+
+        // Hover: nearest sample, values next to the cursor
+        if let Some(hp) = resp.hover_pos() {
+            if hp.x >= plot.left() && hp.x <= plot.right() {
+                let age_h = (plot.right() - hp.x) / plot.width() * range;
+                let mut best: Option<(f32, Instant, chrono::DateTime<chrono::Local>)> = None;
+                for l in lines {
+                    for q in &l.pts {
+                        let a = age_of(q.t);
+                        if a > range {
+                            continue;
+                        }
+                        let d = (a - age_h).abs();
+                        if best.map_or(true, |b| d < b.0) {
+                            best = Some((d, q.t, q.wall));
+                        }
+                    }
+                }
+                if let Some((_, bt, bwall)) = best {
+                    let x = pos(bt, 0.0).x;
+                    painter.vline(x, plot.y_range(), Stroke::new(1.0_f32, p.muted_fg.gamma_multiply(0.7)));
+                    let mut rows: Vec<(f32, Color32, String, String)> = Vec::new();
+                    let mut total = 0.0f32;
+                    for l in lines {
+                        let near = l.pts.iter().min_by(|a, b| {
+                            dt_secs(a.t, bt).partial_cmp(&dt_secs(b.t, bt)).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        if let Some(q) = near {
+                            if dt_secs(q.t, bt) <= 45.0 {
+                                painter.circle_filled(pos(q.t, q.v + q.base), 3.5, l.color);
+                                total += q.v;
+                                rows.push((q.v, l.color, l.name.clone(), (c.fmt)(q.v)));
+                            }
+                        }
+                    }
+                    if c.stacked {
+                        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                        rows.truncate(14);
+                    }
+                    let mut rows: Vec<(Color32, String, String)> = rows.into_iter().map(|(_, c, n, v)| (c, n, v)).collect();
+                    if c.stacked && rows.len() > 1 {
+                        rows.push((p.muted_fg, tr!("Összesen", "Total").to_string(), (c.fmt)(total)));
+                    }
+                    let ago = age_of(bt);
+                    let head = if ago < 2.0 {
+                        trf!("{}  (most)", "{}  (now)", bwall.format("%H:%M:%S"))
+                    } else {
+                        trf!("{}  ({} ezelőtt)", "{}  ({} ago)", bwall.format("%H:%M:%S"), fmt_eta(ago as u64))
+                    };
+                    draw_tooltip(ui.ctx(), p, hp, &head, &rows);
+                }
+            }
+        }
+    }
+
+    // Legend for multiple series: wrapped by hand so it never widens the card
+    if lines.len() >= 2 {
+        let font = FontId::new(12.0, FontFamily::Proportional);
+        let avail = ui.available_width();
+        let items: Vec<(std::sync::Arc<egui::Galley>, Color32)> = lines
+            .iter()
+            .map(|l| (ui.painter().layout_no_wrap(l.name.clone(), font.clone(), p.muted_fg), l.color))
+            .collect();
+        let (row_h, gap) = (16.0f32, 12.0f32);
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        let mut offs: Vec<egui::Vec2> = Vec::with_capacity(items.len());
+        for (g, _) in &items {
+            let w = 12.0 + g.size().x;
+            if x > 0.0 && x + w > avail {
+                x = 0.0;
+                y += row_h;
+            }
+            offs.push(vec2(x, y));
+            x += w + gap;
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(avail, y + row_h), Sense::hover());
+        let painter = ui.painter().with_clip_rect(r);
+        for ((g, col), o) in items.iter().zip(offs) {
+            let o = r.min + o;
+            painter.circle_filled(pos2(o.x + 4.0, o.y + row_h / 2.0), 4.0, *col);
+            painter.galley(pos2(o.x + 12.0, o.y + (row_h - g.size().y) / 2.0), g.clone(), p.muted_fg);
+        }
+    }
+
+    // The card's natural height; shorter cards are aligned to the tallest one
+    let natural = ui.min_rect().height();
+    let pad = min_h - natural - ui.spacing().item_spacing.y;
+    if pad > 0.0 {
+        ui.add_space(pad);
+    }
+    natural
+}
+
+/// Charts in two columns; skips any that has no data yet
+fn chart_grid(ui: &mut Ui, p: &Pal, m: &Metrics, range: f32, key: &str, charts: Vec<Chart>) {
+    let charts: Vec<Chart> = charts
+        .into_iter()
+        .filter(|c| c.series.iter().any(|s| m.get(&s.key).map_or(false, |q| !q.is_empty())))
+        .collect();
+    if charts.is_empty() {
+        return;
+    }
+    // All cards match the tallest card in the grid (based on the previous frame's value)
+    let id = Id::new(("chart_grid_h", key));
+    let min_h = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    let mut tallest = 0.0f32;
+    for pair in charts.chunks(2) {
+        ui.columns(2, |cols| {
+            for (i, c) in pair.iter().enumerate() {
+                let h = chart_sized(&mut cols[i], p, m, range, c, min_h);
+                tallest = tallest.max(h);
+            }
+        });
+    }
+    if (tallest - min_h).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, tallest));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Time range selector (5 min / 15 min / 1 hour)
+fn range_picker(ui: &mut Ui, range: &mut f32) {
+    for (secs, label) in [(3600.0f32, tr!("1 óra", "1 hour")), (900.0, tr!("15 perc", "15 min")), (300.0, tr!("5 perc", "5 min"))] {
+        ui.selectable_value(range, secs, label);
+    }
+}
+
+/// Builds a readable summary from the output of the commands started by buttons
+fn summarize(kind: SshKind, code: i32, out: &str) -> Option<Summary> {
+    if kind == SshKind::Custom {
+        return None;
+    }
+    let json = out.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("Result:")
+            .and_then(|r| serde_json::from_str::<Value>(r.trim()).ok())
+    });
+    if kind == SshKind::DsmCheck {
+        if let Some(j) = &json {
+            if let Some(avail) = j["available"].as_bool() {
+                if !avail {
+                    return Some(Summary { ok: true, title: tr!("A DSM naprakész, nincs elérhető frissítés.", "DSM is up to date; no update is available.").into(), lines: vec![] });
+                }
+                let mut lines = Vec::new();
+                let ver = j["version"].as_str().unwrap_or(tr!("ismeretlen", "unknown"));
+                lines.push(trf!("Verzió: {}", "Version: {}", ver));
+                if let Some(t) = j["type"].as_str() {
+                    let hu = match t {
+                        "nano" => tr!("kisebb frissítés (Update)", "minor update"),
+                        "smallpatch" => tr!("javítócsomag", "patch"),
+                        "critical" => tr!("kritikus frissítés", "critical update"),
+                        other => other,
+                    };
+                    lines.push(trf!("Típus: {}", "Type: {}", hu));
+                }
+                if let Some(b) = j["version_details"]["isSecurityVersion"].as_bool() {
+                    lines.push(trf!("Biztonsági frissítés: {}", "Security update: {}", if b { tr!("igen", "yes") } else { tr!("nem", "no") }));
+                }
+                match j["reboot"].as_str() {
+                    Some("now") => lines.push(tr!("A telepítés után a NAS újraindul.", "The NAS will restart after installation.").into()),
+                    Some("later") => lines.push(tr!("Újraindítás később szükséges.", "A restart will be required later.").into()),
+                    Some("none") | None => {}
+                    Some(o) => lines.push(trf!("Újraindítás: {}", "Restart: {}", o)),
+                }
+                match j["restart"].as_str() {
+                    Some("some") => lines.push(tr!("Néhány szolgáltatás újraindul.", "Some services will restart.").into()),
+                    Some("all") => lines.push(tr!("Minden szolgáltatás újraindul.", "All services will restart.").into()),
+                    _ => {}
+                }
+                lines.push(tr!("Letöltés: „DSM-frissítés letöltése”, majd „DSM telepítése…”.", "To update: “Download DSM update”, then “Install DSM…”.").into());
+                return Some(Summary { ok: true, title: tr!("Új DSM-frissítés érhető el!", "A new DSM update is available!").into(), lines });
+            }
+        }
+    }
+    let last = out.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+    let mut lines = Vec::new();
+    if !last.is_empty() && last.chars().count() < 160 && !last.starts_with("Result:") {
+        lines.push(last);
+    }
+    let title = if code == 0 {
+        match kind {
+            SshKind::DsmDownload => tr!("A parancs lefutott (a letöltés elindult vagy kész).", "The command finished (the download has started or is complete)."),
+            SshKind::DsmStart => tr!("A telepítés elindult.", "Installation has started."),
+            SshKind::PkgUpgrade => tr!("A csomagfrissítés lefutott.", "The package update finished."),
+            _ => tr!("A parancs sikeresen lefutott.", "The command completed successfully."),
+        }
+        .to_string()
+    } else {
+        trf!("A parancs hibával tért vissza (kód: {}).", "The command returned an error (code: {}).", code)
+    };
+    Some(Summary { ok: code == 0, title, lines })
+}
+
+fn summary_box(ui: &mut Ui, p: &Pal, sm: &Summary) {
+    Frame::none()
+        .fill(p.faint)
+        .stroke(Stroke::new(1.0_f32, if sm.ok { p.ok } else { p.destructive }))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(&sm.title).font(bold(14.5)).color(if sm.ok { p.fg } else { p.destructive }));
+            for l in &sm.lines {
+                ui.label(muted(p, l.clone()));
+            }
+        });
+}
+
+enum ContAct {
+    Toggle,
+    Op(ContOp),
+}
+
+/// A container row: status, current resource usage and action buttons
+fn container_row(ui: &mut Ui, p: &Pal, c: &ContainerInfo, expanded: bool, busy: bool) -> Option<ContAct> {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 62.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+    let mut act = None;
+    if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect.shrink2(vec2(6.0, 3.0)), Rounding::same(6.0), p.faint);
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, p.border));
+
+    // Expand arrow
+    let cc = pos2(rect.left() + 18.0, rect.center().y);
+    let chev = Stroke::new(1.6_f32, p.muted_fg);
+    if expanded {
+        ui.painter().add(Shape::line(vec![pos2(cc.x - 4.0, cc.y - 2.0), pos2(cc.x, cc.y + 2.5), pos2(cc.x + 4.0, cc.y - 2.0)], chev));
+    } else {
+        ui.painter().add(Shape::line(vec![pos2(cc.x - 2.0, cc.y - 4.0), pos2(cc.x + 2.5, cc.y), pos2(cc.x - 2.0, cc.y + 4.0)], chev));
+    }
+
+    let (btn, gap) = (30.0, 4.0);
+    let btns_w = 4.0 * btn + 3.0 * gap;
+    let left_x = rect.left() + 36.0;
+    let right_x = rect.right() - 16.0;
+    let left_w = (right_x - btns_w - 14.0 - left_x).max(120.0);
+    let top = rect.top() + 10.0;
+
+    // Row 1: status dot, name, health
+    let dot = if !c.running {
+        p.muted_fg
+    } else if c.health == "unhealthy" {
+        p.destructive
+    } else {
+        p.ok
+    };
+    ui.painter().circle_filled(pos2(left_x + 4.0, top + 10.0), 4.0, dot);
+    let name_col = if c.running { p.fg } else { p.muted_fg };
+    let name_g = ellipsized(ui, &c.name, bold(14.5), name_col, (left_w - 16.0 - 90.0).max(60.0));
+    let name_w = name_g.size().x;
+    ui.painter().galley(pos2(left_x + 16.0, top), name_g, name_col);
+    if !c.health.is_empty() {
+        let hc = match c.health.as_str() {
+            "healthy" => p.ok,
+            "unhealthy" => p.destructive,
+            _ => p.muted_fg,
+        };
+        let g = ui.painter().layout_no_wrap(c.health.clone(), bold(11.0), hc);
+        let br = Rect::from_min_size(pos2(left_x + 16.0 + name_w + 8.0, top + 1.0), vec2(g.size().x + 14.0, 18.0));
+        ui.painter().rect_stroke(br, Rounding::same(9.0), Stroke::new(1.0_f32, hc));
+        ui.painter().galley(br.center() - g.size() / 2.0, g, hc);
+    }
+
+    // Row 2: resource usage
+    let line2 = if c.running && c.has_stats {
+        let mem = if c.mem_limit.is_empty() {
+            c.mem.clone()
+        } else {
+            format!("{} / {} ({})", c.mem, c.mem_limit, c.mem_pct)
+        };
+        let mut s = format!("CPU {}   ·   RAM {}", c.cpu, mem);
+        if let (Some(a), Some(b)) = (c.rx_rate, c.tx_rate) {
+            s += &format!("   ·   ↓ {}/s  ↑ {}/s", fmt_bytes(a as u64), fmt_bytes(b as u64));
+        }
+        s
+    } else {
+        c.status.clone()
+    };
+    let g = ellipsized(ui, &line2, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, left_w - 16.0);
+    ui.painter().galley(pos2(left_x + 16.0, top + 26.0), g, p.muted_fg);
+
+    // Action buttons
+    let bx0 = right_x - btns_w;
+    let cy = rect.center().y;
+    let slot = |i: usize| Rect::from_center_size(pos2(bx0 + btn / 2.0 + i as f32 * (btn + gap), cy), vec2(btn, btn));
+    let base = ui.id();
+    let id = |k: &str| base.with((k, &c.name));
+    if icon_button_at(ui, p, slot(0), id("start"), Icon::Play, tr!("Indítás", "Start"), !c.running && !busy, false) {
+        act = Some(ContAct::Op(ContOp::Start));
+    }
+    if icon_button_at(ui, p, slot(1), id("stop"), Icon::Stop, tr!("Leállítás", "Stop"), c.running && !busy, true) {
+        act = Some(ContAct::Op(ContOp::Stop));
+    }
+    if icon_button_at(ui, p, slot(2), id("restart"), Icon::Restart, tr!("Újraindítás", "Restart"), !busy, false) {
+        act = Some(ContAct::Op(ContOp::Restart));
+    }
+    let upd_tip = if c.compose.is_some() {
+        tr!("Frissítés: új image letöltése és a konténer újralétrehozása (docker compose pull + up -d)", "Update: pull a new image and recreate the container (docker compose pull + up -d)")
+    } else {
+        tr!("Csak Docker Compose-szal (Container Manager → Projekt) létrehozott konténer frissíthető innen", "Only containers created with Docker Compose (Container Manager → Project) can be updated from here")
+    };
+    if icon_button_at(ui, p, slot(3), id("update"), Icon::Update, upd_tip, c.compose.is_some() && !busy, false) {
+        act = Some(ContAct::Op(ContOp::Update));
+    }
+    if act.is_none() && resp.clicked() {
+        act = Some(ContAct::Toggle);
+    }
+    act
+}
+
+/// Details of the expanded container: full resource usage and charts
+fn container_detail(ui: &mut Ui, p: &Pal, m: &Metrics, range: f32, c: &ContainerInfo) {
+    Frame::none().fill(p.faint).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let dash = |t: &str| if t.is_empty() { "–".to_string() } else { t.to_string() };
+        ui.columns(3, |cols| {
+            stat(&mut cols[0], p, "Image", &dash(&c.image));
+            stat(&mut cols[1], p, tr!("Állapot", "Status"), &dash(&c.status));
+            stat(&mut cols[2], p, tr!("Portok", "Ports"), &dash(&c.ports));
+        });
+        ui.columns(3, |cols| {
+            let (pr, sv) = c
+                .compose
+                .as_ref()
+                .map(|x| (x.project.clone(), x.service.clone()))
+                .unwrap_or_default();
+            stat(&mut cols[0], p, tr!("Compose-projekt", "Compose project"), &dash(&pr));
+            stat(&mut cols[1], p, tr!("Szolgáltatás", "Service"), &dash(&sv));
+            stat(&mut cols[2], p, tr!("Azonosító", "ID"), &dash(&c.id));
+        });
+        if c.running && c.has_stats {
+            meter(ui, p, "CPU", c.cpu_pct / 100.0, &dash(&c.cpu));
+            let mem = if c.mem_limit.is_empty() {
+                c.mem.clone()
+            } else {
+                format!("{} / {}  ({})", c.mem, c.mem_limit, c.mem_pct)
+            };
+            meter(ui, p, tr!("Memória", "Memory"), c.mem_pct_f / 100.0, &mem);
+            ui.label(muted(
+                p,
+                trf!(
+                    "Hálózat (összesen): ↓ {} / ↑ {}   ·   Lemez (összesen): olvasás {} / írás {}   ·   Folyamatok: {}", "Network (total): ↓ {} / ↑ {}   ·   Disk (total): read {} / write {}   ·   Processes: {}",
+                    fmt_bytes(c.rx_b as u64),
+                    fmt_bytes(c.tx_b as u64),
+                    fmt_bytes(c.br_b as u64),
+                    fmt_bytes(c.bw_b as u64),
+                    dash(&c.pids),
+                ),
+            ));
+        } else {
+            ui.label(muted(p, tr!("A konténer nem fut, ezért nincs élő erőforrás-adat.", "The container is not running, so there is no live resource data.")));
+        }
+        let n = &c.name;
+        let charts = vec![
+            Chart::new("CPU", vec![cs("CPU", ck(n, "cpu"), pal_color(0))], f_pct_auto).bare().height(90.0),
+            Chart::new(tr!("Memória", "Memory"), vec![cs(tr!("Memória", "Memory"), ck(n, "mem"), pal_color(3))], f_bytes).bare().height(90.0),
+            Chart::new(
+                tr!("Hálózat", "Network"),
+                vec![cs(tr!("Letöltés", "Download"), ck(n, "rx"), p.ok), cs(tr!("Feltöltés", "Upload"), ck(n, "tx"), pal_color(2))],
+                f_rate,
+            )
+            .bare()
+            .height(90.0),
+            Chart::new(
+                tr!("Lemez I/O", "Disk I/O"),
+                vec![cs(tr!("Olvasás", "Read"), ck(n, "br"), pal_color(0)), cs(tr!("Írás", "Write"), ck(n, "bw"), pal_color(8))],
+                f_rate,
+            )
+            .bare()
+            .height(90.0),
+        ];
+        chart_grid(ui, p, m, range, &format!("cd:{}", c.name), charts);
+    });
+}
+
+fn stat(ui: &mut Ui, p: &Pal, label: &str, value: &str) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.label(muted(p, label));
+    // Long values (image name, port list) are truncated so they don't widen the window; full text on hover
+    ui.add(egui::Label::new(RichText::new(value).font(bold(15.0)).color(p.fg)).truncate(true))
+        .on_hover_text(value);
+}
+
+fn meter(ui: &mut Ui, p: &Pal, label: &str, frac: f32, right: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).font(bold(13.0)).color(p.fg));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(muted(p, right));
+        });
+    });
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    ui.painter().rect_filled(r, Rounding::same(3.0), p.border);
+    let frac = frac.clamp(0.0, 1.0);
+    let col = if frac > 0.9 {
+        p.destructive
+    } else if frac > 0.75 {
+        Color32::from_rgb(245, 158, 11)
+    } else {
+        p.ok
+    };
+    if frac > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, vec2((r.width() * frac).max(6.0), 6.0)),
+            Rounding::same(3.0),
+            col,
+        );
+    }
+}
+
+fn main() -> Result<(), eframe::Error> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 680.0])
+            .with_min_inner_size([680.0, 460.0])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon_128.rgba").to_vec(),
+                width: 128,
+                height: 128,
+            }),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Synology Download Station kliens",
+        options,
+        Box::new(|cc| Box::new(App::new(cc))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsm_check_summary() {
+        let out = "UPGRADE_CHECKNEWDSM\nResult: {\"available\":true,\"reboot\":\"now\",\"restart\":\"some\",\"type\":\"nano\",\"version\":\"DSM 7.4.1-90080 Update 2\",\"version_details\":{\"buildnumber\":90080,\"isSecurityVersion\":true,\"major\":7,\"micro\":1,\"minor\":4,\"nano\":2,\"os_name\":\"DSM\"}}\n";
+        let sm = summarize(SshKind::DsmCheck, 0, out).unwrap();
+        assert!(sm.title.contains("Új DSM"));
+        assert!(sm.lines.iter().any(|l| l.contains("DSM 7.4.1-90080 Update 2")));
+        assert!(sm.lines.iter().any(|l| l.contains("Biztonsági frissítés: igen")));
+        let none = summarize(SshKind::DsmCheck, 0, "Result: {\"available\":false}\n").unwrap();
+        assert!(none.title.contains("naprakész"));
+    }
+
+    #[test]
+    fn probe_parse() {
+        let raw = "##PS\n{\"Names\":\"homepage\",\"Image\":\"ghcr.io/gethomepage/homepage:latest\",\"Status\":\"Up 21 hours (healthy)\",\"State\":\"running\"}\n{\"Names\":\"old\",\"Image\":\"x\",\"Status\":\"Exited (0) 2 days ago\",\"State\":\"exited\"}\n##STATS\n{\"Name\":\"homepage\",\"CPUPerc\":\"0.06%\",\"MemUsage\":\"101.9MiB / 7.6GiB\",\"NetIO\":\"1kB / 2kB\"}\n##SMART\n##DEV /dev/sda\nDevice Model:     WDC WD40EFPX-68C6CN0\nUser Capacity:    4,000,787,030,016 bytes [4.00 TB]\nSMART overall-health self-assessment test result: PASSED\nID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE\n  9 Power_On_Hours          0x0032   038   038   000    Old_age   Always       -       24083\n 12 Power_Cycle_Count       0x0032   100   100   000    Old_age   Always       -       47\n194 Temperature_Celsius     0x0022   115   100   000    Old_age   Always       -       35 (Min/Max 20/45)\n";
+        let p = parse_probe(raw);
+        assert_eq!(p.containers.len(), 2);
+        assert_eq!(p.containers[0].name, "homepage");
+        assert_eq!(p.containers[0].health, "healthy");
+        assert_eq!(p.containers[0].cpu, "0.06%");
+        assert_eq!(p.containers[0].mem, "101.9MiB");
+        assert!(!p.containers[1].running);
+        let d = &p.smart[0];
+        assert_eq!(d.model, "WDC WD40EFPX-68C6CN0");
+        assert_eq!(d.capacity, "4.00 TB");
+        assert_eq!(d.health, "PASSED");
+        assert_eq!(d.power_on, Some(24083));
+        assert_eq!(d.cycles, Some(47));
+        assert_eq!(d.temp, Some(35));
+    }
+
+    #[test]
+    fn compose_and_stats_parse() {
+        let raw = "##PS\n{\"ID\":\"abcdef123456789\",\"Names\":\"web\",\"Image\":\"nginx:latest\",\"Ports\":\"0.0.0.0:8080->80/tcp\",\"Status\":\"Up 2 hours\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=site,com.docker.compose.service=web,com.docker.compose.project.working_dir=/volume1/docker/site,com.docker.compose.project.config_files=/volume1/docker/site/a.yml,/volume1/docker/site/b.yml,maintainer=me\"}\n{\"ID\":\"1\",\"Names\":\"solo\",\"Image\":\"x\",\"Status\":\"Up\",\"State\":\"running\",\"Labels\":\"\"}\n##STATS\n{\"Name\":\"web\",\"CPUPerc\":\"12.50%\",\"MemUsage\":\"512MiB / 2GiB\",\"MemPerc\":\"25.00%\",\"NetIO\":\"1.5kB / 3MB\",\"BlockIO\":\"4kB / 0B\",\"PIDs\":\"7\"}\n";
+        let p = parse_probe(raw);
+        assert!(p.has_docker && !p.has_smart);
+        let w = &p.containers.iter().find(|c| c.name == "web").unwrap();
+        let cp = w.compose.as_ref().unwrap();
+        assert_eq!(cp.project, "site");
+        assert_eq!(cp.service, "web");
+        assert_eq!(cp.workdir, "/volume1/docker/site");
+        assert_eq!(cp.files, vec!["/volume1/docker/site/a.yml", "/volume1/docker/site/b.yml"]);
+        assert_eq!(w.id, "abcdef123456");
+        assert!((w.cpu_pct - 12.5).abs() < 1e-4);
+        assert_eq!(w.mem, "512MiB");
+        assert_eq!(w.mem_limit, "2GiB");
+        assert_eq!(w.mem_b as u64, 512 * 1024 * 1024);
+        assert_eq!(w.rx_b as u64, 1500);
+        assert_eq!(w.tx_b as u64, 3_000_000);
+        assert_eq!(w.pids, "7");
+        assert!(p.containers.iter().find(|c| c.name == "solo").unwrap().compose.is_none());
+        // building the update command and rejecting dangerous input
+        let sc = update_script("web", cp).unwrap();
+        assert!(sc.contains("-f \"/volume1/docker/site/a.yml\" -f \"/volume1/docker/site/b.yml\""));
+        assert!(sc.contains("{{.Image}}") && !sc.contains("{{{{"));
+        assert!(!sc.contains('\''), "no apostrophe allowed because of sh -c '…'");
+        let mut bad = cp.clone();
+        bad.workdir = "/x; rm -rf /".into();
+        assert!(update_script("web", &bad).is_err());
+        assert!(safe_cname("my-app_1.2") && !safe_cname("a b") && !safe_cname("-x") && !safe_cname("a;b"));
+    }
+
+    fn frame(ctx: &egui::Context, size: egui::Vec2, ptr: Option<egui::Pos2>, add: &mut dyn FnMut(&egui::Context)) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            ..Default::default()
+        };
+        if let Some(p) = ptr {
+            input.events.push(egui::Event::PointerMoved(p));
+        }
+        if ctx.data(|d| d.get_temp::<bool>(Id::new("test_init"))).is_none() {
+            setup_fonts(ctx);
+            apply_theme(ctx, &Pal::new(true), true);
+            ctx.data_mut(|d| d.insert_temp(Id::new("test_init"), true));
+        }
+        ctx.run(input, |ctx| add(ctx))
+    }
+
+    fn rect_shapes(out: &egui::FullOutput) -> Vec<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn demo_metrics() -> Metrics {
+        let mut m = Metrics::default();
+        let wall = chrono::Local::now();
+        for i in 0..60u64 {
+            let t = Instant::now() - Duration::from_secs(i * 10);
+            for (k, v) in [("a", (i % 7) as f32 * 10.0), ("b", (i % 5) as f32 * 4.0)] {
+                m.map.entry(k.to_string()).or_default().push_front(Pt { t, wall, v });
+            }
+        }
+        m
+    }
+
+    /// Returns the center of the chart's plot area and the tooltip (if any)
+    fn hover_chart(size: egui::Vec2, at: impl Fn(Rect) -> egui::Pos2) -> (Rect, Option<Rect>) {
+        let ctx = egui::Context::default();
+        let p = Pal::new(true);
+        let m = demo_metrics();
+        let ch = Chart::new("Teszt", vec![cs("A", "a", pal_color(0)), cs("B", "b", pal_color(1))], f_pct).max(100.0);
+        let plot_rect = std::cell::Cell::new(Rect::NOTHING);
+        let mut ui_fn = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                chart(ui, &p, &m, 900.0, &ch);
+                plot_rect.set(ui.min_rect());
+            });
+        };
+        let _ = frame(&ctx, size, None, &mut ui_fn);
+        let pr = plot_rect.get();
+        // the chart's plot area is inside the card, below the header
+        let target = at(pr);
+        let _ = frame(&ctx, size, Some(target), &mut ui_fn);
+        let out = frame(&ctx, size, Some(target), &mut ui_fn);
+        // the tooltip is a filled rect starting at the (14,16) offset
+        let tip = rect_shapes(&out).into_iter().find(|r| {
+            let dx = r.min.x - target.x;
+            let dy = r.min.y - target.y;
+            (dx - 14.0).abs() < 1.0 && (dy - 16.0).abs() < 1.0 || (r.max.x - (target.x - 14.0)).abs() < 1.0
+        });
+        (pr, tip)
+    }
+
+    #[test]
+    fn tooltip_is_next_to_the_mouse() {
+        let size = vec2(1000.0, 680.0);
+        let (pr, tip) = hover_chart(size, |r| pos2(r.center().x, r.top() + 80.0));
+        let tip = tip.expect("no tooltip next to the mouse");
+        assert!(tip.min.x > pr.center().x && tip.min.x < pr.center().x + 20.0, "tooltip: {:?}", tip);
+    }
+
+    #[test]
+    fn tooltip_flips_at_the_right_edge() {
+        let size = vec2(1000.0, 680.0);
+        let (_pr, tip) = hover_chart(size, |r| pos2(r.right() - 26.0, r.top() + 80.0));
+        let tip = tip.expect("no tooltip at the right edge");
+        assert!(tip.max.x <= 1000.0 - 4.0 + 0.5, "overflows the screen: {:?}", tip);
+    }
+
+    #[test]
+    fn delete_dialog_is_a_small_card() {
+        let p = Pal::new(true);
+        let measure = |fixed: bool| -> f32 {
+            let ctx = egui::Context::default();
+            let size = vec2(1000.0, 680.0);
+            let mut f = |ctx: &egui::Context| {
+                modal(ctx, &p, true, "t", |ui| {
+                    ui.label("Törlöd a letöltést?");
+                    ui.add_space(12.0);
+                    let row = |ui: &mut Ui| {
+                        button(ui, &p, "Törlés", Variant::Destructive, true, false);
+                        button(ui, &p, "Mégse", Variant::Outline, true, false);
+                    };
+                    if fixed {
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), row);
+                    } else {
+                        ui.with_layout(Layout::right_to_left(Align::Center), row);
+                    }
+                });
+            };
+            let _ = frame(&ctx, size, None, &mut f);
+            let _ = frame(&ctx, size, None, &mut f);
+            ctx.memory(|m| m.area_rect(Id::new(("t", "dialog")))).map_or(0.0, |r| r.height())
+        };
+        let (old, new) = (measure(false), measure(true));
+        println!("popup height: old {} px, new {} px", old, new);
+        assert!(new < 150.0, "the new popup is too tall: {}", new);
+        assert!(old > 300.0, "could not reproduce the bug: {}", old);
+    }
+
+    #[test]
+    fn full_ui_frame_does_not_panic() {
+        // Container row and details rendering with empty/filled data
+        let ctx = egui::Context::default();
+        let p = Pal::new(false);
+        let m = demo_metrics();
+        let c = ContainerInfo {
+            name: "web".into(),
+            running: true,
+            has_stats: true,
+            cpu: "1.00%".into(),
+            mem: "1MiB".into(),
+            mem_limit: "2GiB".into(),
+            mem_pct: "0.1%".into(),
+            health: "healthy".into(),
+            compose: Some(Compose::default()),
+            rx_rate: Some(10.0),
+            tx_rate: Some(20.0),
+            ..Default::default()
+        };
+        let mut f = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = container_row(ui, &p, &c, true, false);
+                container_detail(ui, &p, &m, 900.0, &c);
+                chart_grid(ui, &p, &m, 300.0, "test", vec![
+                    Chart::new("S", vec![cs("a", "a", pal_color(0)), cs("b", "b", pal_color(1))], f_bytes).stacked(),
+                    Chart::new("Üres", vec![cs("x", "nincs", pal_color(2))], f_rate),
+                ]);
+            });
+        };
+        for _ in 0..3 {
+            let _ = frame(&ctx, vec2(1000.0, 800.0), Some(pos2(300.0, 300.0)), &mut f);
+        }
+    }
+}
