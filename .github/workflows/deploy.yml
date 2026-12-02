@@ -131,6 +131,7 @@ jobs:
       - name: Remove the previous release and its old assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release delete latest --cleanup-tag --yes || true
 
       - name: Create release
