@@ -6,8 +6,8 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        res.set("ProductName", "Synology Download Station client");
-        res.set("FileDescription", "Synology Download Station client");
+        res.set("ProductName", "SynoDash");
+        res.set("FileDescription", "SynoDash - Synology Download Station client");
         if let Err(e) = res.compile() {
             // A missing icon must not break the build
             println!("cargo:warning=Embedding the icon failed: {}", e);

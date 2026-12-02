@@ -64,7 +64,7 @@ fn config_dir() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         if let Some(base) = std::env::var_os("APPDATA") {
-            return std::path::PathBuf::from(base).join("syno-dl");
+            return std::path::PathBuf::from(base).join("synodash");
         }
     }
     #[cfg(target_os = "macos")]
@@ -73,16 +73,16 @@ fn config_dir() -> std::path::PathBuf {
             return std::path::PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("syno-dl");
+                .join("synodash");
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return std::path::PathBuf::from(xdg).join("syno-dl");
+            return std::path::PathBuf::from(xdg).join("synodash");
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home).join(".config").join("syno-dl");
+            return std::path::PathBuf::from(home).join(".config").join("synodash");
         }
     }
     std::path::PathBuf::from(".")
@@ -115,7 +115,7 @@ fn save_config(cfg: &Config) {
 #[cfg(windows)]
 mod secret {
     fn entry(key: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new("syno-dl", key).ok()
+        keyring::Entry::new("synodash", key).ok()
     }
     pub fn load(key: &str) -> Option<String> {
         entry(key)?.get_password().ok()
@@ -376,7 +376,7 @@ fn do_login(
     if use_otp && !c.otp.trim().is_empty() {
         p.push(("otp_code", c.otp.trim().to_string()));
         p.push(("enable_device_token", "yes".into()));
-        p.push(("device_name", "syno-dl".into()));
+        p.push(("device_name", "synodash".into()));
     }
     if !c.did.is_empty() {
         p.push(("device_id", c.did.clone()));
@@ -2698,7 +2698,8 @@ impl App {
             self.switch_lang();
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("Synology Download Station").font(bold(24.0)).color(p.fg));
+        ui.label(RichText::new("SynoDash").font(bold(24.0)).color(p.fg));
+        ui.label(muted(p, "Synology Download Station"));
         ui.label(muted(p, tr!("Jelentkezz be a NAS-odra a letöltések kezeléséhez.", "Sign in to your NAS to manage your downloads.")));
         ui.add_space(8.0);
 
@@ -4443,7 +4444,7 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
     eframe::run_native(
-        "Synology Download Station kliens",
+        "SynoDash",
         options,
         Box::new(|cc| Box::new(App::new(cc))),
     )

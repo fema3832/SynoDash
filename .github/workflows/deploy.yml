@@ -15,7 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  BIN_NAME: syno-dl
+  BIN_NAME: synodash
 
 jobs:
   build:
@@ -29,22 +29,22 @@ jobs:
             platform: linux
             arch: x86_64
             target: x86_64-unknown-linux-gnu
-            binary: syno-dl
-            archive: syno-dl-linux-x86_64.tar.gz
+            binary: synodash
+            archive: synodash-linux-x86_64.tar.gz
 
           - os: windows-latest
             platform: windows
             arch: x86_64
             target: x86_64-pc-windows-msvc
-            binary: syno-dl.exe
-            archive: syno-dl-windows-x86_64.zip
+            binary: synodash.exe
+            archive: synodash-windows-x86_64.zip
 
           - os: macos-latest
             platform: macos
             arch: aarch64
             target: aarch64-apple-darwin
-            binary: syno-dl
-            archive: syno-dl-macos-aarch64.tar.gz
+            binary: synodash
+            archive: synodash-macos-aarch64.tar.gz
 
     steps:
       - name: Checkout repository
@@ -92,27 +92,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          stage="dist/syno-dl-${{ matrix.platform }}-${{ matrix.arch }}"
+          stage="dist/synodash-${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir -p "$stage"
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/syno-dl"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/synodash"
           cp README.md "$stage/"
-          chmod +x "$stage/syno-dl"
+          chmod +x "$stage/synodash"
           tar -czf "dist/${{ matrix.archive }}" -C dist "$(basename "$stage")"
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $stage = "dist/syno-dl-${{ matrix.platform }}-${{ matrix.arch }}"
+          $stage = "dist/synodash-${{ matrix.platform }}-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/syno-dl.exe"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/synodash.exe"
           Copy-Item "README.md" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ matrix.archive }}" -Force
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: syno-dl-${{ matrix.platform }}-${{ matrix.arch }}
+          name: synodash-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/${{ matrix.archive }}
           if-no-files-found: error
 
@@ -145,9 +145,9 @@ jobs:
             Commit: ${{ github.sha }}
 
             Downloads:
-            - Linux x86_64: `syno-dl-linux-x86_64.tar.gz`
-            - Windows x86_64: `syno-dl-windows-x86_64.zip`
-            - macOS Apple Silicon: `syno-dl-macos-aarch64.tar.gz`
+            - Linux x86_64: `synodash-linux-x86_64.tar.gz`
+            - Windows x86_64: `synodash-windows-x86_64.zip`
+            - macOS Apple Silicon: `synodash-macos-aarch64.tar.gz`
           make_latest: true
           overwrite_files: true
           fail_on_unmatched_files: true

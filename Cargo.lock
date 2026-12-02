@@ -3359,7 +3359,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "syno-dl"
+name = "synodash"
 version = "0.1.0"
 dependencies = [
  "chrono",
