@@ -206,6 +206,7 @@ See the [open issues](../../issues) for a full list of proposed features and kno
 ## Contributing
 
 Contributions are welcome. If you have an idea, open an issue first so we can discuss the approach.
+See [PLAN.md](PLAN.md) for the roadmap and [TODO.md](TODO.md) for the current backlog.
 
 1. Fork the project.
 2. Create a feature branch: `git checkout -b feature/amazing-feature`.
