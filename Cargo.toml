@@ -2,7 +2,7 @@
 name = "syno-dl"
 version = "0.1.0"
 edition = "2021"
-description = "Simple Windows client for Synology Download Station"
+description = "Cross-platform client for Synology Download Station"
 
 [dependencies]
 eframe = "0.27"

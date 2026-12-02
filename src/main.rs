@@ -60,11 +60,36 @@ struct Config {
     ssh_fp: String,
 }
 
+fn config_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("APPDATA") {
+            return std::path::PathBuf::from(base).join("syno-dl");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("syno-dl");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return std::path::PathBuf::from(xdg).join("syno-dl");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(".config").join("syno-dl");
+        }
+    }
+    std::path::PathBuf::from(".")
+}
+
 fn config_path() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    base.join("syno-dl").join("config.json")
+    config_dir().join("config.json")
 }
 
 fn load_config() -> Config {
@@ -1287,15 +1312,35 @@ fn host_of(base: &str) -> String {
     s.split(':').next().unwrap_or(s).to_string()
 }
 
+fn dest_segments(dest: &str) -> Vec<&str> {
+    dest.trim()
+        .split(|c| c == '/' || c == '\\')
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+fn join_folder(dir: &str, name: &str) -> String {
+    let dir = dir.trim_end_matches(['/', '\\']);
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        #[cfg(windows)]
+        {
+            format!("{}\\{}", dir, name)
+        }
+        #[cfg(not(windows))]
+        {
+            format!("{}/{}", dir, name)
+        }
+    }
+}
+
 /// Builds a Windows path from the destination folder reported by the NAS (e.g. "homes/user/Downloads").
 /// `base` can be empty, just a host name (MYNAS), a share (\\MYNAS\homes), an already existing
 /// complete folder path, or a network drive letter (Z:).
+#[cfg(windows)]
 fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, String> {
-    let rel: Vec<&str> = dest
-        .trim()
-        .split(|c| c == '/' || c == '\\')
-        .filter(|x| !x.is_empty())
-        .collect();
+    let rel = dest_segments(dest);
     if rel.is_empty() {
         return Err(tr!("A NAS nem adott meg célmappát ehhez a feladathoz.", "The NAS did not provide a destination folder for this task.").into());
     }
@@ -1322,29 +1367,67 @@ fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, 
     Ok(format!("\\\\{}\\{}", host, full).trim_end_matches('\\').to_string())
 }
 
-/// Opens the download in Explorer: if the destination folder contains a folder named like the task
-/// (e.g. a torrent's folder), that one; if it's a single file, selects it; otherwise the destination folder.
+/// On macOS/Linux the base can be an absolute mount point (e.g. /mnt/nas or /Volumes/nas);
+/// otherwise an SMB URL is built so the system file manager can mount and open it.
+#[cfg(not(windows))]
+fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, String> {
+    let rel = dest_segments(dest);
+    if rel.is_empty() {
+        return Err(tr!("A NAS nem adott meg célmappát ehhez a feladathoz.", "The NAS did not provide a destination folder for this task.").into());
+    }
+    let b = base.trim();
+    if b.starts_with('/') {
+        let mut path = std::path::PathBuf::from(b);
+        for seg in &rel {
+            path.push(seg);
+        }
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let normalized = b.replace('\\', "/");
+    let host = normalized.trim_start_matches("smb://").trim_matches('/');
+    let host = host.split('/').next().filter(|h| !h.is_empty()).unwrap_or(default_host);
+    Ok(format!("smb://{}/{}", host, rel.join("/")))
+}
+
+/// Opens the download in the system file manager: if the destination folder contains a folder
+/// named like the task (e.g. a torrent's folder), that one; if it's a single file, selects it;
+/// otherwise the destination folder.
 fn open_folder(base: &str, default_host: &str, dest: &str, title: &str) -> Result<String, String> {
-    let unc = resolve_folder(base, default_host, dest)?;
+    let folder = resolve_folder(base, default_host, dest)?;
     let shown = {
         let t = title.trim();
-        let invalid = t.is_empty() || t.contains(|c| "<>:\"/\\|?*".contains(c));
-        if invalid { unc.clone() } else { format!("{}\\{}", unc, t) }
+        let invalid = t.is_empty()
+            || t.contains(|c| c == '\0' || c == '/' || c == '\\')
+            || (cfg!(windows) && t.contains(|c| "<>:\"|?*".contains(c)));
+        if invalid { folder.clone() } else { join_folder(&folder, t) }
     };
     let shown_for_thread = shown.clone();
-    let fallback = unc.clone();
+    let fallback = folder.clone();
     std::thread::spawn(move || {
         // Network access can be slow, so we check it on a background thread
         let p = std::path::Path::new(&shown_for_thread);
-        let mut cmd = std::process::Command::new("explorer");
-        if p.is_dir() {
-            cmd.arg(&shown_for_thread);
-        } else if p.is_file() {
-            cmd.arg(format!("/select,{}", shown_for_thread));
-        } else {
-            cmd.arg(&fallback);
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("explorer");
+            if p.is_dir() {
+                cmd.arg(&shown_for_thread);
+            } else if p.is_file() {
+                cmd.arg(format!("/select,{}", shown_for_thread));
+            } else {
+                cmd.arg(&fallback);
+            }
+            let _ = cmd.spawn();
         }
-        let _ = cmd.spawn();
+        #[cfg(target_os = "macos")]
+        {
+            let target = if p.exists() { shown_for_thread.as_str() } else { fallback.as_str() };
+            let _ = std::process::Command::new("open").arg(target).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let target = if p.exists() { shown_for_thread.as_str() } else { fallback.as_str() };
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        }
     });
     Ok(shown)
 }
