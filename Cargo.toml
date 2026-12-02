@@ -3,6 +3,10 @@ name = "synodash"
 version = "0.1.0"
 edition = "2021"
 description = "Cross-platform client for Synology Download Station"
+license = "MIT"
+repository = "https://github.com/fema3832/SynoDash"
+keywords = ["synology", "download-station", "nas", "gui", "egui"]
+categories = ["gui"]
 
 [dependencies]
 eframe = "0.27"

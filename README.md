@@ -27,6 +27,7 @@
     <img src="https://img.shields.io/github/v/release/fema3832/SynoDash?style=flat-square" alt="Latest release" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust 2021" />
+    <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
   </p>
 </div>
 
@@ -218,7 +219,7 @@ Please keep changes focused and follow the existing code style. Do not commit cr
 
 ## License
 
-A license has not been selected yet. Until a `LICENSE` file is added, the source is available for viewing but not licensed for redistribution.
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for the full text.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

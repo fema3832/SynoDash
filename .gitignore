@@ -1,6 +1,9 @@
 # Rust build kimenet
 /target/
 
+# Release / CI kimenet
+/dist/
+
 # Rust formázó/hibakereső melléktermékek
 **/*.rs.bk
 *.pdb
