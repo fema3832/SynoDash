@@ -23,8 +23,8 @@
   </p>
 
   <p>
-    <img src="https://github.com/fema3832/synodlstatus/actions/workflows/deploy.yml/badge.svg" alt="Build status" />
-    <img src="https://img.shields.io/github/v/release/fema3832/synodlstatus?style=flat-square" alt="Latest release" />
+    <img src="https://github.com/fema3832/SynoDash/actions/workflows/deploy.yml/badge.svg" alt="Build status" />
+    <img src="https://img.shields.io/github/v/release/fema3832/SynoDash?style=flat-square" alt="Latest release" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust 2021" />
   </p>
@@ -116,8 +116,8 @@ Extract the archive and run the `synodash` binary (`synodash.exe` on Windows).
 ### Build from source
 
 ```sh
-git clone https://github.com/fema3832/synodlstatus.git
-cd synodlstatus
+git clone https://github.com/fema3832/SynoDash.git
+cd SynoDash
 cargo build --release
 ```
 
