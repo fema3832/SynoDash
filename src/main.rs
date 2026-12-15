@@ -512,33 +512,93 @@ impl Session {
         self.call("DownloadStation/task.cgi", p).map(|_| ())
     }
 
-    fn create_torrent_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
-        // Download Station requires the file part to be the only multipart POST data;
-        // all other parameters must be passed in the query string (Create limitations).
-        let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
+    /// Default download destination from Download Station settings (if available)
+    fn default_destination(&mut self) -> Option<String> {
+        let data = self
+            .call(
+                "DownloadStation/info.cgi",
+                vec![
+                    ("api", "SYNO.DownloadStation.Info".into()),
+                    ("version", "2".into()),
+                    ("method", "getconfig".into()),
+                ],
+            )
+            .ok()?;
+        data["default_destination"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn torrent_part(filename: &str, bytes: &[u8]) -> Result<reqwest::blocking::multipart::Part, ApiErr> {
+        reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
             .file_name(filename.to_string())
-            .mime_str("application/x-bittorrent")
-            .map_err(|e| ApiErr::Other(e.to_string()))?;
-        let mut params: Vec<(&str, String)> = vec![
-            ("api", "SYNO.DownloadStation.Task".into()),
-            ("version", "1".into()),
-            ("method", "create".into()),
-            ("_sid", self.sid.clone()),
-        ];
-        if !dest.trim().is_empty() {
-            params.push(("destination", dest.trim().to_string()));
+            .mime_str("application/octet-stream")
+            .map_err(|e| ApiErr::Other(e.to_string()))
+    }
+
+    fn send_multipart(&self, url: &str, form: reqwest::blocking::multipart::Form, sid_in_query: bool) -> Result<Value, ApiErr> {
+        let mut req = self.http.post(url);
+        if sid_in_query {
+            req = req.query(&[("_sid", self.sid.as_str())]);
         }
-        let resp = self
-            .http
-            .post(format!("{}/webapi/DownloadStation/task.cgi", self.creds.base))
-            .query(&params)
-            .multipart(reqwest::blocking::multipart::Form::new().part("file", part))
+        let resp = req
+            .multipart(form)
             .send()
             .map_err(|e| ApiErr::Other(trf!("Kapcsolódási hiba: {}", "Connection error: {}", e)))?;
         let body = resp
             .text()
             .map_err(|e| ApiErr::Other(trf!("Hiba a válasz olvasásakor: {}", "Error reading the response: {}", e)))?;
         parse_response_body(&body)
+    }
+
+    /// Modern DownloadStation2 API (DSM 7+), matching what DSM's own Download Station UI sends
+    fn create_torrent_v2_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
+        let dest = dest.trim();
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("api", "SYNO.DownloadStation2.Task")
+            .text("version", "2")
+            .text("method", "create")
+            .text("type", "\"file\"")
+            .text("file", r#"["torrent"]"#)
+            .text("create_list", "false");
+        if !dest.is_empty() {
+            let quoted = serde_json::to_string(dest).map_err(|e| ApiErr::Other(e.to_string()))?;
+            form = form.text("destination", quoted);
+        }
+        form = form.part("torrent", Self::torrent_part(filename, bytes)?);
+        self.send_multipart(
+            &format!("{}/webapi/entry.cgi", self.creds.base),
+            form,
+            true,
+        )
+    }
+
+    /// Older DownloadStation API (DSM 6 and earlier fallback)
+    fn create_torrent_v1_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
+        let dest = dest.trim();
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("api", "SYNO.DownloadStation.Task")
+            .text("version", "1")
+            .text("method", "create")
+            .text("_sid", self.sid.clone());
+        if !dest.is_empty() {
+            form = form.text("destination", dest.to_string());
+        }
+        form = form.part("file", Self::torrent_part(filename, bytes)?);
+        self.send_multipart(
+            &format!("{}/webapi/DownloadStation/task.cgi", self.creds.base),
+            form,
+            false,
+        )
+    }
+
+    fn create_torrent_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
+        match self.create_torrent_v2_once(filename, bytes, dest) {
+            // If the newer API is not available on this DSM/Download Station, fall back to the old one
+            Err(ApiErr::Code(c)) if matches!(c, 102 | 103 | 104) => self.create_torrent_v1_once(filename, bytes, dest),
+            other => other,
+        }
     }
 
     /// Upload a local .torrent file to Download Station
@@ -557,10 +617,15 @@ impl Session {
             .filter(|n| !n.is_empty())
             .unwrap_or("upload.torrent")
             .to_string();
-        match self.create_torrent_once(&name, &bytes, dest) {
+        let dest = if dest.trim().is_empty() {
+            self.default_destination().unwrap_or_default()
+        } else {
+            dest.trim().to_string()
+        };
+        match self.create_torrent_once(&name, &bytes, &dest) {
             Err(ApiErr::Code(c)) if matches!(c, 105 | 106 | 119) => {
                 self.relogin().map_err(|e| describe(&e, true))?;
-                self.create_torrent_once(&name, &bytes, dest)
+                self.create_torrent_once(&name, &bytes, &dest)
                     .map(|_| ())
                     .map_err(|e| describe(&e, false))
             }
@@ -4893,51 +4958,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn torrent_upload_sends_file_only_in_body() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).unwrap();
-                assert!(n > 0, "connection closed before headers");
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            assert!(!headers.to_ascii_lowercase().contains("transfer-encoding: chunked"));
-            let content_len: usize = headers
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse().ok())
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_len {
-                let n = stream.read(&mut tmp).unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body = buf[header_end..].to_vec();
-            let payload = r#"{"success":true,"data":{}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                payload.len(),
-                payload
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            (headers, body)
-        });
-        let s = Session {
+    fn mock_server_session(addr: std::net::SocketAddr) -> Session {
+        Session {
             http: build_http(false).unwrap(),
             creds: Creds {
                 base: format!("http://{}", addr),
@@ -4949,22 +4971,107 @@ mod tests {
             },
             sid: "sid123".into(),
             did: None,
+        }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "connection closed before headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
         };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        assert!(!headers.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+        let content_len: usize = headers
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        (headers, buf[header_end..].to_vec())
+    }
+
+    fn write_http_json(stream: &mut std::net::TcpStream, payload: &str) {
+        use std::io::Write;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
+
+    #[test]
+    fn torrent_upload_uses_download_station2() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut stream);
+            write_http_json(&mut stream, r#"{"success":true,"data":{}}"#);
+            req
+        });
+        let s = mock_server_session(addr);
         let r = s.create_torrent_once("movie.torrent", b"d4:infod4:name3:abc", "video/film");
         assert!(r.is_ok(), "{:?}", r.err());
         let (headers, body) = handle.join().unwrap();
         let request_line = headers.lines().next().unwrap();
-        assert!(request_line.contains("/webapi/DownloadStation/task.cgi?"));
-        assert!(request_line.contains("api=SYNO.DownloadStation.Task"));
-        assert!(request_line.contains("version=1"));
-        assert!(request_line.contains("method=create"));
+        assert!(request_line.contains("/webapi/entry.cgi?"));
         assert!(request_line.contains("_sid=sid123"));
-        assert!(request_line.contains("destination=video%2Ffilm"));
         let body_s = String::from_utf8_lossy(&body);
-        assert_eq!(body_s.matches("; name=\"").count(), 1, "body: {}", body_s);
-        assert!(body_s.contains("; name=\"file\""));
-        assert!(body_s.contains("filename=\"movie.torrent\""));
-        assert!(!body_s.contains("; name=\"api\""));
+        assert!(body_s.contains("name=\"api\"\r\n\r\nSYNO.DownloadStation2.Task"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"version\"\r\n\r\n2"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"method\"\r\n\r\ncreate"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"type\"\r\n\r\n\"file\""), "body: {}", body_s);
+        assert!(body_s.contains("name=\"file\"\r\n\r\n[\"torrent\"]"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"destination\"\r\n\r\n\"video/film\""), "body: {}", body_s);
+        assert!(body_s.contains("name=\"create_list\"\r\n\r\nfalse"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"torrent\"; filename=\"movie.torrent\""), "body: {}", body_s);
+        assert!(body_s.contains("Content-Type: application/octet-stream"), "body: {}", body_s);
+    }
+
+    #[test]
+    fn torrent_upload_falls_back_to_legacy_api() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            for payload in [
+                r#"{"success":false,"error":{"code":102}}"#,
+                r#"{"success":true,"data":{}}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                write_http_json(&mut stream, payload);
+                out.push(req);
+            }
+            out
+        });
+        let s = mock_server_session(addr);
+        let r = s.create_torrent_once("movie.torrent", b"d4:infod4:name3:abc", "video/film");
+        assert!(r.is_ok(), "{:?}", r.err());
+        let reqs = handle.join().unwrap();
+        assert!(reqs[0].0.lines().next().unwrap().contains("/webapi/entry.cgi?"));
+        let second_line = reqs[1].0.lines().next().unwrap();
+        assert!(second_line.contains("/webapi/DownloadStation/task.cgi"));
+        let body_s = String::from_utf8_lossy(&reqs[1].1);
+        assert!(body_s.contains("name=\"api\"\r\n\r\nSYNO.DownloadStation.Task"), "body: {}", body_s);
+        assert!(body_s.contains("name=\"file\"; filename=\"movie.torrent\""), "body: {}", body_s);
     }
 
     #[test]
