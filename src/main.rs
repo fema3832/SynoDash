@@ -771,17 +771,21 @@ impl Session {
         Err(tr!("A törlés túl sokáig tart, a NAS a háttérben folytatja.", "Deletion is taking too long; the NAS will continue in the background.").into())
     }
 
-    fn delete_tasks(&mut self, ids: &[String], files: bool) -> Result<String, String> {
-        // The file list must be fetched before the task is deleted
+    fn delete_tasks(&mut self, ids: &[String], files: bool, file_ids: &[String]) -> Result<String, String> {
+        // The file list must be fetched before the task is deleted.
+        // Tasks that have not downloaded anything yet are deleted without touching files.
         let mut targets = Vec::new();
         if files {
-            for id in ids {
+            for id in file_ids {
                 targets.push(self.task_files(id)?);
             }
         }
         self.action("delete", ids)?;
         if !files {
             return Ok(tr!("Feladat törölve (a fájlok megmaradtak).", "Task removed (the files were kept).").into());
+        }
+        if file_ids.is_empty() {
+            return Ok(tr!("Feladat törölve (nem volt letöltött fájl).", "Task removed (there were no downloaded files).").into());
         }
         for (dest, names) in &targets {
             self.delete_files(dest, names)
@@ -896,7 +900,8 @@ enum Cmd {
     Add { uris: Vec<String>, files: Vec<PathBuf>, dest: String },
     Pause(Vec<String>),
     Resume(Vec<String>),
-    Delete { ids: Vec<String>, files: bool },
+    /// `file_ids` is the subset of `ids` that actually has downloaded files to delete
+    Delete { ids: Vec<String>, files: bool, file_ids: Vec<String> },
     SysInfo,
     Ssh(SshJob),
 }
@@ -990,7 +995,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     })(),
                     Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
                     Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
-                    Cmd::Delete { ids, files } => s.delete_tasks(&ids, files).map(|m| Some(Event::Info(m))),
+                    Cmd::Delete { ids, files, file_ids } => s.delete_tasks(&ids, files, &file_ids).map(|m| Some(Event::Info(m))),
                     Cmd::SysInfo => Ok(Some(Event::Sys(s.sysinfo()))),
                     _ => Ok(None),
                 };
@@ -2546,8 +2551,14 @@ enum Tab {
 #[derive(Clone)]
 struct DeleteReq {
     ids: Vec<String>,
+    /// Subset of `ids` that has downloaded files on the NAS
+    file_ids: Vec<String>,
     title: String,
     files: bool,
+}
+
+fn task_has_files(t: &Task) -> bool {
+    t.downloaded > 0 || matches!(t.status.as_str(), "finished" | "seeding")
 }
 
 const CMD_DSM_CHECK: &str = "/usr/syno/sbin/synoupgrade --check";
@@ -3181,13 +3192,17 @@ impl eframe::App for App {
             }
         }
 
-        if self.logged_in && self.last_refresh.elapsed() > Duration::from_secs(3) {
+        // Only poll while the window is focused; when unfocused the app stays idle (no periodic
+        // repaint, no network/SSH requests). Focusing the window refreshes immediately.
+        let focused = ctx.input(|i| i.focused);
+        if self.logged_in && focused && self.last_refresh.elapsed() > Duration::from_secs(3) {
             let _ = self.tx.send(Cmd::Refresh);
             self.last_refresh = Instant::now();
         }
         // For the history we also collect data in the background (less often if the NAS tab isn't open)
         let sys_every = if self.tab == Tab::System { 5 } else { 15 };
         if self.logged_in
+            && focused
             && !self.sys_pending
             && (self.sys.is_none() || self.last_sys.elapsed() > Duration::from_secs(sys_every))
         {
@@ -3198,7 +3213,7 @@ impl eframe::App for App {
         // Docker: refreshed every 15 s on the NAS tab, less often in the background (only if Auto is on).
         // S.M.A.R.T. runs only on first load and manual refresh (so we don't wake the disks).
         let probe_every = if self.tab == Tab::System { 15 } else { 60 };
-        if self.logged_in && !self.probe_running {
+        if self.logged_in && focused && !self.probe_running {
             if self.tab == Tab::System && !self.probe_tried {
                 let smart = self.probe.as_ref().map_or(true, |p| !p.has_smart && p.smart.is_empty());
                 self.start_probe(true, smart);
@@ -3209,7 +3224,9 @@ impl eframe::App for App {
                 self.start_probe(true, false);
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if focused && (self.connecting || self.probe_running || self.ssh_running) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         let p = Pal::new(self.dark);
 
@@ -3231,6 +3248,9 @@ impl eframe::App for App {
                     ui.label(RichText::new(&self.status).size(12.5).color(col));
                 });
             });
+
+        // Batch actions for selected tasks, pinned above the status bar so no scrolling is needed
+        self.selection_bar_ui(ctx, &p);
 
         // Content
         let content_w = if self.logged_in { 960.0 } else { 420.0 };
@@ -3453,6 +3473,89 @@ impl App {
         }
     }
 
+    fn selection_bar_ui(&mut self, ctx: &egui::Context, p: &Pal) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let tasks = self.tasks.clone();
+        let selected_tasks: Vec<&Task> = tasks.iter().filter(|t| self.selected.contains(&t.id)).collect();
+        if selected_tasks.is_empty() {
+            return;
+        }
+        let count = selected_tasks.len();
+        let pause_ids: Vec<String> = selected_tasks
+            .iter()
+            .filter(|t| can_pause(&t.status))
+            .map(|t| t.id.clone())
+            .collect();
+        let resume_ids: Vec<String> = selected_tasks
+            .iter()
+            .filter(|t| can_resume(&t.status) || can_seed(t))
+            .map(|t| t.id.clone())
+            .collect();
+        let ids: Vec<String> = selected_tasks.iter().map(|t| t.id.clone()).collect();
+        let file_ids: Vec<String> = selected_tasks
+            .iter()
+            .filter(|t| task_has_files(t))
+            .map(|t| t.id.clone())
+            .collect();
+        let (mut do_pause, mut do_resume, mut do_delete, mut clear) = (false, false, false, false);
+        egui::TopBottomPanel::bottom("selection_bar")
+            .frame(
+                Frame::none()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(trf!("{} kijelölve", "{} selected", count))
+                            .font(bold(13.0))
+                            .color(p.fg),
+                    );
+                    if button(ui, p, tr!("Szüneteltetés", "Pause"), Variant::Outline, !pause_ids.is_empty(), false)
+                        .on_hover_text(tr!("A kijelölt, szüneteltethető feladatok szüneteltetése", "Pause the selected pausable tasks"))
+                        .clicked()
+                    {
+                        do_pause = true;
+                    }
+                    if button(ui, p, tr!("Folytatás / seedelés", "Resume / seed"), Variant::Outline, !resume_ids.is_empty(), false)
+                        .on_hover_text(tr!("A kijelölt szüneteltetett feladatok folytatása, illetve kész torrentek seedelése", "Resume the selected paused tasks, or start seeding finished torrents"))
+                        .clicked()
+                    {
+                        do_resume = true;
+                    }
+                    if button(ui, p, tr!("Törlés", "Delete"), Variant::Destructive, true, false)
+                        .on_hover_text(tr!("A kijelölt feladatok törlése (fájlokkal vagy anélkül)", "Delete the selected tasks (with or without files)"))
+                        .clicked()
+                    {
+                        do_delete = true;
+                    }
+                    if button(ui, p, tr!("Kijelölés törlése", "Clear selection"), Variant::Ghost, true, false).clicked() {
+                        clear = true;
+                    }
+                });
+            });
+        if do_pause && !pause_ids.is_empty() {
+            let _ = self.tx.send(Cmd::Pause(pause_ids));
+        }
+        if do_resume && !resume_ids.is_empty() {
+            let _ = self.tx.send(Cmd::Resume(resume_ids));
+        }
+        if do_delete && !ids.is_empty() {
+            self.confirm_delete = Some(DeleteReq {
+                title: trf!("{} kijelölt feladat", "{} selected tasks", ids.len()),
+                ids,
+                file_ids,
+                files: false,
+            });
+        }
+        if clear {
+            self.selected.clear();
+        }
+    }
+
     fn downloads_ui(&mut self, ui: &mut Ui, p: &Pal) {
         // New download
         let mut add_links = false;
@@ -3657,27 +3760,9 @@ impl App {
         let mut resume_all = false;
         let mut refresh = false;
         let mut row_act: Option<(usize, RowAction)> = None;
-        let mut batch_pause = false;
-        let mut batch_resume = false;
-        let mut batch_delete = false;
-        let mut clear_selection = false;
         let mut select_finished = false;
         let mut select_unfinished = false;
         let mut select_all = false;
-
-        let selected_tasks: Vec<&Task> = tasks.iter().filter(|t| self.selected.contains(&t.id)).collect();
-        let sel_count = selected_tasks.len();
-        let sel_pause_ids: Vec<String> = selected_tasks
-            .iter()
-            .filter(|t| can_pause(&t.status))
-            .map(|t| t.id.clone())
-            .collect();
-        let sel_resume_ids: Vec<String> = selected_tasks
-            .iter()
-            .filter(|t| can_resume(&t.status) || can_seed(t))
-            .map(|t| t.id.clone())
-            .collect();
-        let sel_delete_ids: Vec<String> = selected_tasks.iter().map(|t| t.id.clone()).collect();
         let any_finished = shown.iter().any(|t| t.status == "finished");
         let any_unfinished = shown.iter().any(|t| t.status != "finished");
         let loaded = self.tasks_loaded;
@@ -3697,7 +3782,7 @@ impl App {
                             .margin(vec2(10.0, 8.0)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, p, tr!("Frissítés", "Refresh"), Variant::Ghost, true, false).on_hover_text(tr!("A letöltéslista azonnali frissítése (egyébként 3 mp-enként automatikus)", "Refresh the download list now (otherwise automatic every 3 s)")).clicked() {
+                        if button(ui, p, tr!("Frissítés", "Refresh"), Variant::Ghost, true, false).on_hover_text(tr!("A letöltéslista azonnali frissítése (egyébként aktív ablaknál 3 mp-enként automatikus)", "Refresh the download list now (otherwise automatic every 3 s while the window is active)")).clicked() {
                             refresh = true;
                         }
                         if button(ui, p, tr!("Összes folytatása", "Resume all"), Variant::Ghost, any_paused, false).on_hover_text(tr!("Az összes szüneteltetett letöltés folytatása", "Resume all paused downloads")).clicked() {
@@ -3714,57 +3799,28 @@ impl App {
                 .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
             ui.add_space(1.0);
 
-            if !tasks.is_empty() {
+            if !tasks.is_empty() && self.selected.is_empty() {
                 Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        if sel_count > 0 {
-                            ui.label(
-                                RichText::new(trf!("{} kijelölve", "{} selected", sel_count))
-                                    .font(bold(13.0))
-                                    .color(p.fg),
-                            );
-                            if button(ui, p, tr!("Szüneteltetés", "Pause"), Variant::Outline, !sel_pause_ids.is_empty(), false)
-                                .on_hover_text(tr!("A kijelölt, szüneteltethető feladatok szüneteltetése", "Pause the selected pausable tasks"))
-                                .clicked()
-                            {
-                                batch_pause = true;
-                            }
-                            if button(ui, p, tr!("Folytatás / seedelés", "Resume / seed"), Variant::Outline, !sel_resume_ids.is_empty(), false)
-                                .on_hover_text(tr!("A kijelölt szüneteltetett feladatok folytatása, illetve kész torrentek seedelése", "Resume the selected paused tasks, or start seeding finished torrents"))
-                                .clicked()
-                            {
-                                batch_resume = true;
-                            }
-                            if button(ui, p, tr!("Törlés", "Delete"), Variant::Destructive, true, false)
-                                .on_hover_text(tr!("A kijelölt feladatok törlése (fájlokkal vagy anélkül)", "Delete the selected tasks (with or without files)"))
-                                .clicked()
-                            {
-                                batch_delete = true;
-                            }
-                            if button(ui, p, tr!("Kijelölés törlése", "Clear selection"), Variant::Ghost, true, false).clicked() {
-                                clear_selection = true;
-                            }
-                        } else {
-                            ui.label(muted(p, tr!("Kijelölés:", "Select:")));
-                            if button(ui, p, tr!("Kész", "Finished"), Variant::Ghost, any_finished, false)
-                                .on_hover_text(tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads"))
-                                .clicked()
-                            {
-                                select_finished = true;
-                            }
-                            if button(ui, p, tr!("Nem kész", "Unfinished"), Variant::Ghost, any_unfinished, false)
-                                .on_hover_text(tr!("Az összes látható, még nem befejezett letöltés kijelölése", "Select all visible unfinished downloads"))
-                                .clicked()
-                            {
-                                select_unfinished = true;
-                            }
-                            if button(ui, p, tr!("Mind", "All"), Variant::Ghost, !shown.is_empty(), false)
-                                .on_hover_text(tr!("Az összes látható letöltés kijelölése", "Select all visible downloads"))
-                                .clicked()
-                            {
-                                select_all = true;
-                            }
+                        ui.label(muted(p, tr!("Kijelölés:", "Select:")));
+                        if button(ui, p, tr!("Kész", "Finished"), Variant::Ghost, any_finished, false)
+                            .on_hover_text(tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads"))
+                            .clicked()
+                        {
+                            select_finished = true;
+                        }
+                        if button(ui, p, tr!("Nem kész", "Unfinished"), Variant::Ghost, any_unfinished, false)
+                            .on_hover_text(tr!("Az összes látható, még nem befejezett letöltés kijelölése", "Select all visible unfinished downloads"))
+                            .clicked()
+                        {
+                            select_unfinished = true;
+                        }
+                        if button(ui, p, tr!("Mind", "All"), Variant::Ghost, !shown.is_empty(), false)
+                            .on_hover_text(tr!("Az összes látható letöltés kijelölése", "Select all visible downloads"))
+                            .clicked()
+                        {
+                            select_all = true;
                         }
                     });
                 });
@@ -3856,22 +3912,6 @@ impl App {
             let ids: Vec<String> = tasks.iter().filter(|t| can_resume(&t.status)).map(|t| t.id.clone()).collect();
             let _ = self.tx.send(Cmd::Resume(ids));
         }
-        if batch_pause && !sel_pause_ids.is_empty() {
-            let _ = self.tx.send(Cmd::Pause(sel_pause_ids.clone()));
-        }
-        if batch_resume && !sel_resume_ids.is_empty() {
-            let _ = self.tx.send(Cmd::Resume(sel_resume_ids.clone()));
-        }
-        if batch_delete && !sel_delete_ids.is_empty() {
-            self.confirm_delete = Some(DeleteReq {
-                title: trf!("{} kijelölt feladat", "{} selected tasks", sel_delete_ids.len()),
-                ids: sel_delete_ids.clone(),
-                files: false,
-            });
-        }
-        if clear_selection {
-            self.selected.clear();
-        }
         if select_finished {
             for t in &shown {
                 if t.status == "finished" {
@@ -3906,6 +3946,7 @@ impl App {
                 RowAction::Delete => {
                     self.confirm_delete = Some(DeleteReq {
                         ids: vec![t.id.clone()],
+                        file_ids: if task_has_files(t) { vec![t.id.clone()] } else { Vec::new() },
                         title: t.title.clone(),
                         files: false,
                     });
@@ -4327,6 +4368,10 @@ impl App {
 
     fn delete_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
         let Some(mut req) = self.confirm_delete.clone() else { return };
+        let can_delete_files = !req.file_ids.is_empty();
+        if !can_delete_files {
+            req.files = false;
+        }
         let (mut confirm, mut cancel) = (false, false);
         let esc = modal(ctx, p, self.dark, "del", |ui| {
             let heading = if req.ids.len() > 1 {
@@ -4340,12 +4385,20 @@ impl App {
             ui.radio_value(&mut req.files, false, RichText::new(tr!("Csak a feladat", "Task only")).size(14.0));
             ui.add(egui::Label::new(muted(p, tr!("Eltűnik a Download Station listájából, a letöltött fájlok a NAS-on maradnak.", "It disappears from the Download Station list; downloaded files stay on the NAS."))).wrap(true));
             ui.add_space(4.0);
-            ui.radio_value(&mut req.files, true, RichText::new(tr!("A feladat és a letöltött fájlok", "The task and downloaded files")).size(14.0));
-            ui.add(egui::Label::new(muted(p, tr!("A fájlok is törlődnek a NAS-ról. Ez nem visszavonható.", "The files are also deleted from the NAS. This cannot be undone."))).wrap(true));
+            if can_delete_files {
+                ui.radio_value(&mut req.files, true, RichText::new(tr!("A feladat és a letöltött fájlok", "The task and downloaded files")).size(14.0));
+                if req.ids.len() > req.file_ids.len() {
+                    ui.add(egui::Label::new(muted(p, tr!("A még nem letöltött feladatoknál nincs mit törölni, azok csak a listából tűnnek el.", "The tasks that have not downloaded anything yet have no files to delete; they only disappear from the list."))).wrap(true));
+                } else {
+                    ui.add(egui::Label::new(muted(p, tr!("A fájlok is törlődnek a NAS-ról. Ez nem visszavonható.", "The files are also deleted from the NAS. This cannot be undone."))).wrap(true));
+                }
+            } else {
+                ui.add(egui::Label::new(muted(p, tr!("Ehhez még nincs letöltött fájl a NAS-on, ezért csak a feladat törölhető.", "There are no downloaded files on the NAS yet, so only the task can be removed."))).wrap(true));
+            }
             ui.add_space(12.0);
             // Fixed-height row: otherwise `with_layout` would take up the whole window height
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                let label = if req.files {
+                let label = if req.files && can_delete_files {
                     tr!("Törlés fájlokkal", "Delete with files")
                 } else if req.ids.len() > 1 {
                     tr!("Feladatok törlése", "Delete tasks")
@@ -4364,7 +4417,11 @@ impl App {
             for id in &req.ids {
                 self.selected.remove(id);
             }
-            let _ = self.tx.send(Cmd::Delete { ids: req.ids, files: req.files });
+            let _ = self.tx.send(Cmd::Delete {
+                ids: req.ids,
+                files: req.files && can_delete_files,
+                file_ids: req.file_ids,
+            });
             self.confirm_delete = None;
         } else if cancel || esc {
             self.confirm_delete = None;
