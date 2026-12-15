@@ -2006,6 +2006,16 @@ fn icon_button_at(
     enabled && clicked
 }
 
+/// Non-interactive label with the same 34 px row geometry as `button`, so their texts align
+fn flat_label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 4.0, 34.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+    resp
+}
+
 fn ellipsized(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping {
@@ -3516,10 +3526,11 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(trf!("{} kijelölve", "{} selected", count))
-                            .font(bold(13.0))
-                            .color(p.fg),
+                    flat_label(
+                        ui,
+                        &trf!("{} kijelölve", "{} selected", count),
+                        bold(13.0),
+                        p.fg,
                     );
                     if button(ui, p, tr!("Szüneteltetés", "Pause"), Variant::Outline, !pause_ids.is_empty(), false)
                         .on_hover_text(tr!("A kijelölt, szüneteltethető feladatok szüneteltetése", "Pause the selected pausable tasks"))
@@ -3634,7 +3645,12 @@ impl App {
                             {
                                 pick_torrents = true;
                             }
-                            ui.label(muted(p, tr!("vagy húzd ide a .torrent fájlt", "or drop a .torrent file here")));
+                            flat_label(
+                                ui,
+                                tr!("vagy húzd ide a .torrent fájlt", "or drop a .torrent file here"),
+                                FontId::new(13.0, FontFamily::Proportional),
+                                p.muted_fg,
+                            );
                         });
                         if !self.torrents.is_empty() {
                             ui.add_space(2.0);
@@ -3810,7 +3826,12 @@ impl App {
                 Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(muted(p, tr!("Kijelölés:", "Select:")));
+                        flat_label(
+                            ui,
+                            tr!("Kijelölés:", "Select:"),
+                            FontId::new(13.0, FontFamily::Proportional),
+                            p.muted_fg,
+                        );
                         if button(ui, p, tr!("Kész", "Finished"), Variant::Ghost, any_finished, false)
                             .on_hover_text(tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads"))
                             .clicked()
