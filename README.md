@@ -62,7 +62,7 @@ The UI is built with Rust and [egui/eframe], works on Windows, Linux and macOS, 
 
 ## Features
 
-- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, and delete tasks with or without their files.
+- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, delete tasks with or without their files, and multi-select tasks for batch actions.
 - **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times, estimated time left, torrent files and tracker statuses.
 - **NAS dashboard** — load, memory, network, disk and temperature history charts, volumes, disks, Docker containers and S.M.A.R.T. data.
 - **DSM maintenance** — DSM update check / download / install, package upgrades, container actions and custom SSH commands.
@@ -158,6 +158,7 @@ cargo run --release
 
    - **Add** — paste links or magnet URIs and click **Add links**, or choose `.torrent` files (or drag them onto the window) and click **Upload torrents**.
    - **Details** — click a task row to expand its destination folder, username, URL, timestamps, estimated time left, contained files and tracker statuses (plus the live speed chart while active).
+   - **Multi-select** — tick the checkbox on several tasks (or use the quick **Finished** / **Unfinished** / **All** selectors) to pause, resume/seed or delete them together.
    - ⏸ **Pause** / ▶ **Resume** — only enabled when valid for the current task state.
    - ⏹ **Stop** — removes the task from Download Station after confirmation. Downloaded files stay on the NAS unless you choose to delete them.
    - 📁 **Open folder** — opens the download folder in the system file manager.

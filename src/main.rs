@@ -2040,18 +2040,49 @@ fn field(ui: &mut Ui, p: &Pal, label: &str, value: &mut String, hint: &str, pass
     )
 }
 
+fn checkbox_at(ui: &mut Ui, p: &Pal, rect: Rect, id: Id, checked: bool, tip: &str) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    let b = Rect::from_center_size(rect.center(), vec2(17.0, 17.0));
+    if checked {
+        painter.rect_filled(b, Rounding::same(4.0), p.primary);
+        let s = Stroke::new(1.8_f32, p.primary_fg);
+        painter.add(Shape::line(
+            vec![
+                pos2(b.left() + 4.0, b.center().y),
+                pos2(b.center().x - 0.5, b.bottom() - 4.5),
+                pos2(b.right() - 3.5, b.top() + 4.0),
+            ],
+            s,
+        ));
+    } else {
+        let fill = if hovered { p.accent } else { p.card };
+        let stroke = Stroke::new(1.2_f32, if hovered { p.ring } else { p.input });
+        painter.rect(b, Rounding::same(4.0), fill, stroke);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    resp.on_hover_text(tip);
+    clicked
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Pause,
     Resume,
     Delete,
     Folder,
+    /// Toggle the multi-select checkbox of the row
+    Select,
     /// Expanding/collapsing the row (speed chart)
     Toggle,
 }
 
 /// A task row: name, status badge, progress and action buttons
-fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Option<RowAction> {
+fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected: bool) -> Option<RowAction> {
     let w = ui.available_width();
     let (rect, row_resp) = ui.allocate_exact_size(vec2(w, 88.0), Sense::click());
     let mut act = None;
@@ -2059,7 +2090,10 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
         return None;
     }
 
-    if ui.rect_contains_pointer(rect) {
+    if selected {
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(6.0, 4.0)), Rounding::same(6.0), p.accent);
+    } else if ui.rect_contains_pointer(rect) {
         ui.painter()
             .rect_filled(rect.shrink2(vec2(6.0, 4.0)), Rounding::same(6.0), p.faint);
     }
@@ -2068,8 +2102,20 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
             .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, p.border));
     }
 
+    let base_id = ui.id();
+    let id = |k: &str| base_id.with((k, &t.id));
+
+    // Multi-select checkbox
+    let cb_rect = Rect::from_center_size(
+        pos2(rect.left() + 23.0, rect.center().y),
+        vec2(22.0, 22.0),
+    );
+    if checkbox_at(ui, p, cb_rect, id("select"), selected, tr!("Kijelölés", "Select")) {
+        act = Some(RowAction::Select);
+    }
+
     // Expand arrow (clicking the row shows task details and the speed chart)
-    let cc = pos2(rect.left() + 12.0, rect.center().y);
+    let cc = pos2(rect.left() + 44.0, rect.center().y);
     let chev = Stroke::new(1.6_f32, p.muted_fg);
     if expanded {
         ui.painter().add(Shape::line(vec![pos2(cc.x - 4.0, cc.y - 2.0), pos2(cc.x, cc.y + 2.5), pos2(cc.x + 4.0, cc.y - 2.0)], chev));
@@ -2077,7 +2123,7 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
         ui.painter().add(Shape::line(vec![pos2(cc.x - 2.0, cc.y - 4.0), pos2(cc.x + 2.5, cc.y), pos2(cc.x - 2.0, cc.y + 4.0)], chev));
     }
 
-    let pad = 28.0;
+    let pad = 62.0;
     let (btn, gap) = (30.0, 4.0);
     let btns_w = 4.0 * btn + 3.0 * gap;
     let left_x = rect.left() + pad;
@@ -2177,8 +2223,6 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
             vec2(btn, btn),
         )
     };
-    let base_id = ui.id();
-    let id = |k: &str| base_id.with((k, &t.id));
     if icon_button_at(ui, p, slot(0), id("pause"), Icon::Pause, tr!("Szüneteltetés", "Pause"), can_pause(&t.status), false) {
         act = Some(RowAction::Pause);
     }
@@ -2495,7 +2539,7 @@ enum Tab {
 
 #[derive(Clone)]
 struct DeleteReq {
-    id: String,
+    ids: Vec<String>,
     title: String,
     files: bool,
 }
@@ -2644,6 +2688,8 @@ struct App {
     torrents: Vec<PathBuf>,
     dest: String,
     tasks: Vec<Task>,
+    /// Multi-selected task IDs for batch actions
+    selected: HashSet<String>,
     /// Delete awaiting confirmation
     confirm_delete: Option<DeleteReq>,
     tab: Tab,
@@ -2715,6 +2761,7 @@ impl App {
             torrents: Vec::new(),
             dest: String::new(),
             tasks: Vec::new(),
+            selected: HashSet::new(),
             confirm_delete: None,
             tab: Tab::Downloads,
             tasks_loaded: false,
@@ -2786,6 +2833,7 @@ impl App {
             match ev {
                 Event::LoggedIn { did } => {
                     self.tasks_loaded = false;
+                    self.selected.clear();
                     self.logged_in = true;
                     self.connecting = false;
                     self.otp.clear();
@@ -2813,6 +2861,7 @@ impl App {
                     self.logged_in = false;
                     self.connecting = false;
                     self.tasks.clear();
+                    self.selected.clear();
                     self.confirm_delete = None;
                     self.tasks_loaded = false;
                     self.metrics = Metrics::default();
@@ -2843,6 +2892,8 @@ impl App {
                     }
                     self.metrics.put("dl:down", down);
                     self.metrics.put("dl:up", up);
+                    let live: HashSet<String> = t.iter().map(|x| x.id.clone()).collect();
+                    self.selected.retain(|id| live.contains(id));
                     self.tasks = t;
                     self.tasks_loaded = true;
                 }
@@ -3600,6 +3651,29 @@ impl App {
         let mut resume_all = false;
         let mut refresh = false;
         let mut row_act: Option<(usize, RowAction)> = None;
+        let mut batch_pause = false;
+        let mut batch_resume = false;
+        let mut batch_delete = false;
+        let mut clear_selection = false;
+        let mut select_finished = false;
+        let mut select_unfinished = false;
+        let mut select_all = false;
+
+        let selected_tasks: Vec<&Task> = tasks.iter().filter(|t| self.selected.contains(&t.id)).collect();
+        let sel_count = selected_tasks.len();
+        let sel_pause_ids: Vec<String> = selected_tasks
+            .iter()
+            .filter(|t| can_pause(&t.status))
+            .map(|t| t.id.clone())
+            .collect();
+        let sel_resume_ids: Vec<String> = selected_tasks
+            .iter()
+            .filter(|t| can_resume(&t.status) || can_seed(t))
+            .map(|t| t.id.clone())
+            .collect();
+        let sel_delete_ids: Vec<String> = selected_tasks.iter().map(|t| t.id.clone()).collect();
+        let any_finished = shown.iter().any(|t| t.status == "finished");
+        let any_unfinished = shown.iter().any(|t| t.status != "finished");
         let loaded = self.tasks_loaded;
 
         card(ui, p, 0.0, |ui| {
@@ -3634,6 +3708,66 @@ impl App {
                 .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
             ui.add_space(1.0);
 
+            if !tasks.is_empty() {
+                Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        if sel_count > 0 {
+                            ui.label(
+                                RichText::new(trf!("{} kijelölve", "{} selected", sel_count))
+                                    .font(bold(13.0))
+                                    .color(p.fg),
+                            );
+                            if button(ui, p, tr!("Szüneteltetés", "Pause"), Variant::Outline, !sel_pause_ids.is_empty(), false)
+                                .on_hover_text(tr!("A kijelölt, szüneteltethető feladatok szüneteltetése", "Pause the selected pausable tasks"))
+                                .clicked()
+                            {
+                                batch_pause = true;
+                            }
+                            if button(ui, p, tr!("Folytatás / seedelés", "Resume / seed"), Variant::Outline, !sel_resume_ids.is_empty(), false)
+                                .on_hover_text(tr!("A kijelölt szüneteltetett feladatok folytatása, illetve kész torrentek seedelése", "Resume the selected paused tasks, or start seeding finished torrents"))
+                                .clicked()
+                            {
+                                batch_resume = true;
+                            }
+                            if button(ui, p, tr!("Törlés", "Delete"), Variant::Destructive, true, false)
+                                .on_hover_text(tr!("A kijelölt feladatok törlése (fájlokkal vagy anélkül)", "Delete the selected tasks (with or without files)"))
+                                .clicked()
+                            {
+                                batch_delete = true;
+                            }
+                            if button(ui, p, tr!("Kijelölés törlése", "Clear selection"), Variant::Ghost, true, false).clicked() {
+                                clear_selection = true;
+                            }
+                        } else {
+                            ui.label(muted(p, tr!("Kijelölés:", "Select:")));
+                            if button(ui, p, tr!("Kész", "Finished"), Variant::Ghost, any_finished, false)
+                                .on_hover_text(tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads"))
+                                .clicked()
+                            {
+                                select_finished = true;
+                            }
+                            if button(ui, p, tr!("Nem kész", "Unfinished"), Variant::Ghost, any_unfinished, false)
+                                .on_hover_text(tr!("Az összes látható, még nem befejezett letöltés kijelölése", "Select all visible unfinished downloads"))
+                                .clicked()
+                            {
+                                select_unfinished = true;
+                            }
+                            if button(ui, p, tr!("Mind", "All"), Variant::Ghost, !shown.is_empty(), false)
+                                .on_hover_text(tr!("Az összes látható letöltés kijelölése", "Select all visible downloads"))
+                                .clicked()
+                            {
+                                select_all = true;
+                            }
+                        }
+                    });
+                });
+                let r = ui.available_rect_before_wrap();
+                ui.painter()
+                    .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
+                ui.add_space(1.0);
+            }
+
             if shown.is_empty() {
                 ui.add_space(28.0);
                 ui.vertical_centered(|ui| {
@@ -3653,7 +3787,8 @@ impl App {
                 let n = shown.len();
                 for (i, t) in shown.iter().enumerate() {
                     let open = self.exp_tasks.contains(&t.id);
-                    if let Some(a) = task_row(ui, p, t, i + 1 == n && !open, open) {
+                    let selected = self.selected.contains(&t.id);
+                    if let Some(a) = task_row(ui, p, t, i + 1 == n && !open, open, selected) {
                         row_act = Some((i, a));
                     }
                     if open {
@@ -3715,6 +3850,41 @@ impl App {
             let ids: Vec<String> = tasks.iter().filter(|t| can_resume(&t.status)).map(|t| t.id.clone()).collect();
             let _ = self.tx.send(Cmd::Resume(ids));
         }
+        if batch_pause && !sel_pause_ids.is_empty() {
+            let _ = self.tx.send(Cmd::Pause(sel_pause_ids.clone()));
+        }
+        if batch_resume && !sel_resume_ids.is_empty() {
+            let _ = self.tx.send(Cmd::Resume(sel_resume_ids.clone()));
+        }
+        if batch_delete && !sel_delete_ids.is_empty() {
+            self.confirm_delete = Some(DeleteReq {
+                title: trf!("{} kijelölt feladat", "{} selected tasks", sel_delete_ids.len()),
+                ids: sel_delete_ids.clone(),
+                files: false,
+            });
+        }
+        if clear_selection {
+            self.selected.clear();
+        }
+        if select_finished {
+            for t in &shown {
+                if t.status == "finished" {
+                    self.selected.insert(t.id.clone());
+                }
+            }
+        }
+        if select_unfinished {
+            for t in &shown {
+                if t.status != "finished" {
+                    self.selected.insert(t.id.clone());
+                }
+            }
+        }
+        if select_all {
+            for t in &shown {
+                self.selected.insert(t.id.clone());
+            }
+        }
         if let Some((i, a)) = row_act {
             let t = &shown[i];
             match a {
@@ -3728,7 +3898,16 @@ impl App {
                     let _ = self.tx.send(Cmd::Resume(vec![t.id.clone()]));
                 }
                 RowAction::Delete => {
-                    self.confirm_delete = Some(DeleteReq { id: t.id.clone(), title: t.title.clone(), files: false });
+                    self.confirm_delete = Some(DeleteReq {
+                        ids: vec![t.id.clone()],
+                        title: t.title.clone(),
+                        files: false,
+                    });
+                }
+                RowAction::Select => {
+                    if !self.selected.remove(&t.id) {
+                        self.selected.insert(t.id.clone());
+                    }
                 }
                 RowAction::Toggle => {
                     if !self.exp_tasks.remove(&t.id) {
@@ -4144,7 +4323,12 @@ impl App {
         let Some(mut req) = self.confirm_delete.clone() else { return };
         let (mut confirm, mut cancel) = (false, false);
         let esc = modal(ctx, p, self.dark, "del", |ui| {
-            ui.label(RichText::new(tr!("Törlöd a letöltést?", "Delete the download?")).font(bold(16.0)).color(p.fg));
+            let heading = if req.ids.len() > 1 {
+                trf!("Törlöd a kijelölt letöltéseket? ({})", "Delete the selected downloads? ({})", req.ids.len())
+            } else {
+                tr!("Törlöd a letöltést?", "Delete the download?").to_string()
+            };
+            ui.label(RichText::new(heading).font(bold(16.0)).color(p.fg));
             ui.add(egui::Label::new(muted(p, format!("„{}”", req.title))).wrap(true));
             ui.add_space(6.0);
             ui.radio_value(&mut req.files, false, RichText::new(tr!("Csak a feladat", "Task only")).size(14.0));
@@ -4155,7 +4339,13 @@ impl App {
             ui.add_space(12.0);
             // Fixed-height row: otherwise `with_layout` would take up the whole window height
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                let label = if req.files { tr!("Törlés fájlokkal", "Delete with files") } else { tr!("Feladat törlése", "Delete task") };
+                let label = if req.files {
+                    tr!("Törlés fájlokkal", "Delete with files")
+                } else if req.ids.len() > 1 {
+                    tr!("Feladatok törlése", "Delete tasks")
+                } else {
+                    tr!("Feladat törlése", "Delete task")
+                };
                 if button(ui, p, label, Variant::Destructive, true, false).clicked() {
                     confirm = true;
                 }
@@ -4165,7 +4355,10 @@ impl App {
             });
         });
         if confirm {
-            let _ = self.tx.send(Cmd::Delete { ids: vec![req.id], files: req.files });
+            for id in &req.ids {
+                self.selected.remove(id);
+            }
+            let _ = self.tx.send(Cmd::Delete { ids: req.ids, files: req.files });
             self.confirm_delete = None;
         } else if cancel || esc {
             self.confirm_delete = None;
@@ -5267,6 +5460,7 @@ mod tests {
         };
         let mut f = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = task_row(ui, &p, &t, true, false, true);
                 task_detail(ui, &p, &t);
             });
         };
