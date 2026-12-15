@@ -1798,10 +1798,15 @@ fn file_is_downloaded(f: &TaskFile) -> bool {
 /// Opens a specific downloaded file of a task with the default application
 fn open_task_file(base: &str, default_host: &str, t: &Task, file_index: usize) -> Result<String, String> {
     let folder = resolve_folder(base, default_host, &t.dest)?;
-    let Some(f) = t.files.get(file_index) else {
+    let filename = if let Some(f) = t.files.get(file_index) {
+        f.filename.clone()
+    } else if t.files.is_empty() && file_index == 0 {
+        // HTTP/other tasks only expose the task title, which is the downloaded file name
+        t.title.clone()
+    } else {
         return Err(tr!("A fájl nem található a feladat adatai között.", "The file was not found in the task details.").into());
     };
-    let rel = f.filename.trim_matches('/');
+    let rel = filename.trim_matches('/');
     if rel.is_empty() || !rel.split('/').all(safe_segment) {
         return Err(tr!("A fájl útvonala érvénytelen.", "The file path is invalid.").into());
     }
@@ -2365,6 +2370,7 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         ui.painter().add(Shape::line(vec![pos2(cc.x - 2.0, cc.y - 4.0), pos2(cc.x + 2.5, cc.y), pos2(cc.x - 2.0, cc.y + 4.0)], chev));
     }
 
+    let done = task_is_done_status(&t.status);
     let pad = 62.0;
     let (btn, gap) = (30.0, 4.0);
     let btns_w = 4.0 * btn + 3.0 * gap;
@@ -2488,18 +2494,25 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     ) {
         act = Some(RowAction::Delete);
     }
+    let folder_tip = if !done {
+        tr!(
+            "A mappa csak a letöltés befejezése után nyitható meg",
+            "The folder can be opened after the download finishes"
+        )
+        .to_string()
+    } else if t.dest.is_empty() {
+        tr!("Mappa megnyitása a NAS-on", "Open folder on the NAS").to_string()
+    } else {
+        trf!("Mappa megnyitása a NAS-on: {}", "Open folder on the NAS: {}", t.dest)
+    };
     if icon_button_at(
         ui,
         p,
         slot(3),
         id("folder"),
         Icon::Folder,
-        &if t.dest.is_empty() {
-            tr!("Mappa megnyitása a NAS-on", "Open folder on the NAS").to_string()
-        } else {
-            trf!("Mappa megnyitása a NAS-on: {}", "Open folder on the NAS: {}", t.dest)
-        },
-        !t.dest.is_empty(),
+        &folder_tip,
+        done && !t.dest.is_empty(),
         false,
     ) {
         act = Some(RowAction::Folder);
@@ -2592,8 +2605,9 @@ fn file_type_color(name: &str, p: &Pal) -> Color32 {
     }
 }
 
-fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str, open_id: Id) -> bool {
+fn task_file_row(ui: &mut Ui, p: &Pal, t: &Task, f: &TaskFile, prefix: &str, open_id: Id) -> bool {
     let mut clicked = false;
+    let task_done = task_is_done_status(&t.status);
     ui.horizontal(|ui| {
         let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
         let gap = ui.spacing().item_spacing.x;
@@ -2625,7 +2639,8 @@ fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str, open_id: Id) 
             ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
         });
         let (_, slot) = ui.allocate_space(vec2(icon_w, 24.0));
-        if file_is_downloaded(f)
+        if task_done
+            && file_is_downloaded(f)
             && icon_button_at(
                 ui,
                 p,
@@ -2643,12 +2658,12 @@ fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str, open_id: Id) 
     clicked
 }
 
-fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, prefix: &str) -> Option<usize> {
+fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, files: &[TaskFile], prefix: &str) -> Option<usize> {
     ui.spacing_mut().item_spacing.y = 4.0;
     let mut clicked = None;
-    for (i, f) in t.files.iter().enumerate() {
+    for (i, f) in files.iter().enumerate() {
         let open_id = ui.id().with(("open_file", &t.id, i));
-        if task_file_row(ui, p, f, prefix, open_id) {
+        if task_file_row(ui, p, t, f, prefix, open_id) {
             clicked = Some(i);
         }
     }
@@ -2656,10 +2671,25 @@ fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, prefix: &str) -> Option<usi
 }
 
 fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
-    let prefix = common_file_prefix(&t.files);
+    // HTTP/non-torrent tasks do not return a file array; show the task's file as a single row
+    let synthetic = if t.files.is_empty() && !t.title.trim().is_empty() {
+        let downloaded = if t.downloaded > 0 { t.downloaded } else { t.size };
+        Some(vec![TaskFile {
+            filename: t.title.clone(),
+            size: t.size,
+            downloaded,
+        }])
+    } else {
+        None
+    };
+    let files: &[TaskFile] = synthetic.as_deref().unwrap_or(&t.files);
+    if files.is_empty() {
+        return None;
+    }
+    let prefix = common_file_prefix(files);
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(trf!("Fájlok ({})", "Files ({})", t.files.len()))
+            RichText::new(trf!("Fájlok ({})", "Files ({})", files.len()))
                 .font(bold(15.0))
                 .color(p.fg),
         );
@@ -2676,7 +2706,7 @@ fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if t.files.len() > 10 {
+            if files.len() > 10 {
                 let row_h = 24.0;
                 let gap = 4.0;
                 let h = 10.0 * row_h + 9.0 * gap + 4.0;
@@ -2688,12 +2718,12 @@ fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
                         .id_source(("task_files", &t.id))
                         .max_height(h)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| render_task_files(ui, p, t, &prefix))
+                        .show(ui, |ui| render_task_files(ui, p, t, files, &prefix))
                         .inner
                 })
                 .inner
             } else {
-                render_task_files(ui, p, t, &prefix)
+                render_task_files(ui, p, t, files, &prefix)
             }
         })
         .inner
@@ -2789,11 +2819,14 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
     }
     task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
 
-    if !t.files.is_empty() {
+    if !t.files.is_empty() || !t.title.trim().is_empty() {
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        clicked_file = task_files_section(ui, p, t);
+        let clicked = task_files_section(ui, p, t);
+        if clicked.is_some() {
+            clicked_file = clicked;
+        }
     }
 
     if !t.trackers.is_empty() {
@@ -2991,6 +3024,10 @@ struct App {
     rx: Receiver<Event>,
     last_refresh: Instant,
     tray: Option<tray::Tray>,
+    /// Window hidden to the tray (still polling/notifying in the background)
+    hidden: bool,
+    /// Real quit requested from the tray menu
+    quitting: bool,
 }
 
 impl App {
@@ -3069,6 +3106,8 @@ impl App {
             rx: ev_rx,
             last_refresh: Instant::now(),
             tray,
+            hidden: false,
+            quitting: false,
         };
         // Automatic sign-in if the password is saved
         if app.remember && !app.host.trim().is_empty() && !app.user.trim().is_empty() {
@@ -3495,6 +3534,18 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
+        // Closing the window with the tray icon present hides it to the tray instead of exiting.
+        // The tray menu's Quit item sets `quitting` and lets the close go through.
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            self.info(tr!(
+                "SynoDash a tálcán fut tovább. Kilépés: jobb klikk a tálca ikonon → Kilépés.",
+                "SynoDash keeps running in the tray. To exit: right-click the tray icon → Quit."
+            ));
+        }
+
         if self.logged_in {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
@@ -3553,6 +3604,7 @@ impl eframe::App for App {
         };
         match tray_action {
             tray::Action::Show => {
+                self.hidden = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3583,7 +3635,10 @@ impl eframe::App for App {
                     }
                 }
             }
-            tray::Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            tray::Action::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             tray::Action::None => {}
         }
         // For the history we also collect data in the background (less often if the NAS tab isn't open)
@@ -3611,8 +3666,13 @@ impl eframe::App for App {
                 self.start_probe(true, false);
             }
         }
-        if focused && (self.connecting || self.probe_running || self.ssh_running) {
+        if !self.hidden && focused && (self.connecting || self.probe_running || self.ssh_running) {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Hidden to the tray: keep polling/notifications above, but don't draw the window
+        if self.hidden {
+            return;
         }
 
         let p = Pal::new(self.dark);
