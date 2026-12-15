@@ -62,7 +62,7 @@ The UI is built with Rust and [egui/eframe], works on Windows, Linux and macOS, 
 
 ## Features
 
-- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, delete tasks with or without their files, open downloaded files, and multi-select tasks for batch actions.
+- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, delete tasks with or without their files, open downloaded files directly from the task's file list, and multi-select tasks for batch actions.
 - **Notifications and tray icon** — a desktop notification appears with the name of each finished download, and the Windows system tray icon shows active download counts/speeds plus quick show / pause all / resume all / quit actions.
 - **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times, estimated time left, torrent files and tracker statuses.
 - **NAS dashboard** — load, memory, network, disk and temperature history charts, volumes, disks, Docker containers and S.M.A.R.T. data.
@@ -163,7 +163,7 @@ cargo run --release
    - ⏸ **Pause** / ▶ **Resume** — only enabled when valid for the current task state.
    - ⏹ **Stop** — removes the task from Download Station after confirmation. Downloaded files stay on the NAS unless you choose to delete them.
    - 📁 **Open folder** — opens the download folder in the system file manager.
-   - ↗ **Open file** — opens the downloaded file in its default application (or the task folder for multi-file torrents).
+   - ↗ **Open file** — in the expanded task details, every already-downloaded file row has an open button that launches it in its default application.
    - **Tray icon (Windows)** — hover for a compact active-download/speed summary; left click shows the window, right click offers pause all / resume all / quit.
 
 4. Use the **NAS status** tab for load, memory, network, disk and temperature charts, volumes, disks, Docker containers and S.M.A.R.T. data.

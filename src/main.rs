@@ -1791,39 +1791,27 @@ fn notify_download_done(title: &str) {
     });
 }
 
-/// Opens the downloaded file (single-file task) or the task's folder (multi-file torrent)
-fn open_downloaded(base: &str, default_host: &str, t: &Task) -> Result<String, String> {
+fn file_is_downloaded(f: &TaskFile) -> bool {
+    f.downloaded > 0 && (f.size == 0 || f.downloaded >= f.size)
+}
+
+/// Opens a specific downloaded file of a task with the default application
+fn open_task_file(base: &str, default_host: &str, t: &Task, file_index: usize) -> Result<String, String> {
     let folder = resolve_folder(base, default_host, &t.dest)?;
-    let rel = if t.files.len() == 1 {
-        let f = t.files[0].filename.trim_matches('/');
-        let ok = !f.is_empty() && f.split('/').all(safe_segment);
-        ok.then_some(f)
-    } else if t.files.is_empty() {
-        let title = t.title.trim();
-        (!title.is_empty() && safe_segment(title)).then_some(title)
-    } else {
-        None
+    let Some(f) = t.files.get(file_index) else {
+        return Err(tr!("A fájl nem található a feladat adatai között.", "The file was not found in the task details.").into());
     };
-    let target = if let Some(rel) = rel {
-        let mut p = folder.clone();
-        for seg in rel.split('/').filter(|s| !s.is_empty()) {
-            p = join_folder(&p, seg);
-        }
-        p
-    } else {
-        let title = t.title.trim();
-        if !title.is_empty() && safe_segment(title) {
-            join_folder(&folder, title)
-        } else {
-            folder.clone()
-        }
-    };
+    let rel = f.filename.trim_matches('/');
+    if rel.is_empty() || !rel.split('/').all(safe_segment) {
+        return Err(tr!("A fájl útvonala érvénytelen.", "The file path is invalid.").into());
+    }
+    let mut target = folder;
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        target = join_folder(&target, seg);
+    }
     let target_thread = target.clone();
-    let fallback = folder;
     std::thread::spawn(move || {
-        if open::that(&target_thread).is_err() {
-            let _ = open::that(&fallback);
-        }
+        let _ = open::that(&target_thread);
     });
     Ok(target)
 }
@@ -2329,7 +2317,6 @@ enum RowAction {
     Resume,
     Delete,
     Folder,
-    Open,
     /// Toggle the multi-select checkbox of the row
     Select,
     /// Expanding/collapsing the row (speed chart)
@@ -2380,7 +2367,7 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
 
     let pad = 62.0;
     let (btn, gap) = (30.0, 4.0);
-    let btns_w = 5.0 * btn + 4.0 * gap;
+    let btns_w = 4.0 * btn + 3.0 * gap;
     let left_x = rect.left() + pad;
     let right_x = rect.right() - pad;
     let left_w = (right_x - btns_w - 16.0 - left_x).max(80.0);
@@ -2517,18 +2504,6 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     ) {
         act = Some(RowAction::Folder);
     }
-    if icon_button_at(
-        ui,
-        p,
-        slot(4),
-        id("open"),
-        Icon::Open,
-        tr!("Letöltött fájl megnyitása", "Open downloaded file"),
-        task_has_files(t),
-        false,
-    ) {
-        act = Some(RowAction::Open);
-    }
     if act.is_none() && row_resp.clicked() {
         act = Some(RowAction::Toggle);
     }
@@ -2617,12 +2592,14 @@ fn file_type_color(name: &str, p: &Pal) -> Color32 {
     }
 }
 
-fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
+fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str, open_id: Id) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
-        let info_w = 180.0;
         let gap = ui.spacing().item_spacing.x;
-        let name_w = (ui.available_width() - info_w - gap).max(120.0);
+        let icon_w = 24.0;
+        let info_w = 160.0;
+        let name_w = (ui.available_width() - info_w - icon_w - 2.0 * gap).max(100.0);
         let col = file_type_color(short, p);
         let g = ellipsized(ui, short, FontId::new(13.0, FontFamily::Proportional), col, name_w);
         let (r, resp) = ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
@@ -2647,17 +2624,38 @@ fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
         ui.allocate_ui_with_layout(vec2(info_w, 24.0), Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
         });
+        let (_, slot) = ui.allocate_space(vec2(icon_w, 24.0));
+        if file_is_downloaded(f)
+            && icon_button_at(
+                ui,
+                p,
+                slot,
+                open_id,
+                Icon::Open,
+                tr!("Fájl megnyitása", "Open file"),
+                true,
+                false,
+            )
+        {
+            clicked = true;
+        }
     });
+    clicked
 }
 
-fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, prefix: &str) {
+fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, prefix: &str) -> Option<usize> {
     ui.spacing_mut().item_spacing.y = 4.0;
-    for f in &t.files {
-        task_file_row(ui, p, f, prefix);
+    let mut clicked = None;
+    for (i, f) in t.files.iter().enumerate() {
+        let open_id = ui.id().with(("open_file", &t.id, i));
+        if task_file_row(ui, p, f, prefix, open_id) {
+            clicked = Some(i);
+        }
     }
+    clicked
 }
 
-fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) {
+fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
     let prefix = common_file_prefix(&t.files);
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -2690,12 +2688,15 @@ fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) {
                         .id_source(("task_files", &t.id))
                         .max_height(h)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| render_task_files(ui, p, t, &prefix));
-                });
+                        .show(ui, |ui| render_task_files(ui, p, t, &prefix))
+                        .inner
+                })
+                .inner
             } else {
-                render_task_files(ui, p, t, &prefix);
+                render_task_files(ui, p, t, &prefix)
             }
-        });
+        })
+        .inner
 }
 
 fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
@@ -2768,8 +2769,10 @@ fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
 }
 
 /// All task details Download Station reports (destination, URL, timestamps, …)
-fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
+/// Returns the clicked file index if a file's open button was pressed.
+fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
     ui.spacing_mut().item_spacing.y = 6.0;
+    let mut clicked_file = None;
     let dash = |s: &str| if s.trim().is_empty() { "–".to_string() } else { s.to_string() };
     let kind = if t.kind.is_empty() { "–".to_string() } else { t.kind.to_uppercase() };
     task_detail_row(ui, p, tr!("Fájlnév", "File name"), &dash(&t.title));
@@ -2790,7 +2793,7 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        task_files_section(ui, p, t);
+        clicked_file = task_files_section(ui, p, t);
     }
 
     if !t.trackers.is_empty() {
@@ -2799,6 +2802,7 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
         ui.add_space(4.0);
         task_trackers_section(ui, p, t);
     }
+    clicked_file
 }
 
 // ───────────────────────── Application ─────────────────────────
@@ -4154,6 +4158,7 @@ impl App {
         let mut resume_all = false;
         let mut refresh = false;
         let mut row_act: Option<(usize, RowAction)> = None;
+        let mut file_act: Option<(usize, usize)> = None;
         let mut select_finished = false;
         let mut select_unfinished = false;
         let mut select_all = false;
@@ -4255,7 +4260,9 @@ impl App {
                     if open {
                         Frame::none().fill(p.faint).inner_margin(Margin::symmetric(28.0, 18.0)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            task_detail(ui, p, t);
+                            if let Some(fi) = task_detail(ui, p, t) {
+                                file_act = Some((i, fi));
+                            }
                             if t.status != "finished" {
                                 ui.add_space(10.0);
                                 let ch = Chart::new(
@@ -4364,10 +4371,13 @@ impl App {
                     Ok(path) => self.info(trf!("Mappa megnyitva: {}", "Folder opened: {}", path)),
                     Err(e) => self.error(e),
                 },
-                RowAction::Open => match open_downloaded(&self.smb_host, &host_of(&self.base_url()), t) {
-                    Ok(path) => self.info(trf!("Megnyitva: {}", "Opened: {}", path)),
-                    Err(e) => self.error(e),
-                },
+            }
+        }
+        if let Some((ti, fi)) = file_act {
+            let t = &shown[ti];
+            match open_task_file(&self.smb_host, &host_of(&self.base_url()), t, fi) {
+                Ok(path) => self.info(trf!("Megnyitva: {}", "Opened: {}", path)),
+                Err(e) => self.error(e),
             }
         }
     }
@@ -5945,7 +5955,7 @@ mod tests {
         let mut f = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = task_row(ui, &p, &t, true, false, true);
-                task_detail(ui, &p, &t);
+                let _ = task_detail(ui, &p, &t);
             });
         };
         for _ in 0..2 {
