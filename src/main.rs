@@ -2307,24 +2307,21 @@ fn tracker_status_error(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "error" | "fail" | "failed")
 }
 
-/// Directory prefix shared by every file in a torrent, e.g. "Show.S01/" 
+/// Dominant top-level folder shared by the nested files in a torrent, e.g. "Show.S01/"
 fn common_file_prefix(files: &[TaskFile]) -> String {
-    let mut iter = files.iter().map(|f| f.filename.split('/').collect::<Vec<_>>());
-    let Some(first) = iter.next() else { return String::new() };
-    let mut common_len = first.len().saturating_sub(1);
-    for parts in iter {
-        let max = common_len.min(parts.len().saturating_sub(1));
-        let mut i = 0;
-        while i < max && first[i] == parts[i] {
-            i += 1;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in files {
+        let name = f.filename.trim_start_matches('/');
+        if let Some((dir, _)) = name.split_once('/') {
+            if !dir.is_empty() {
+                *counts.entry(dir).or_default() += 1;
+            }
         }
-        common_len = i;
     }
-    if common_len == 0 {
-        String::new()
-    } else {
-        format!("{}/", first[..common_len].join("/"))
-    }
+    let Some((dir, _)) = counts.into_iter().max_by_key(|(_, n)| *n) else {
+        return String::new();
+    };
+    format!("{}/", dir)
 }
 
 fn file_type_color(name: &str, p: &Pal) -> Color32 {
@@ -2386,6 +2383,13 @@ fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
     });
 }
 
+fn render_task_files(ui: &mut Ui, p: &Pal, t: &Task, prefix: &str) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for f in &t.files {
+        task_file_row(ui, p, f, prefix);
+    }
+}
+
 fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) {
     let prefix = common_file_prefix(&t.files);
     ui.horizontal_wrapped(|ui| {
@@ -2407,21 +2411,23 @@ fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) {
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_source(("task_files", &t.id))
-                .auto_shrink([false, true]);
-            // Only cap the height when there are more than 10 files; fewer files use their natural height
             if t.files.len() > 10 {
                 let row_h = 24.0;
                 let gap = 4.0;
-                scroll = scroll.max_height(10.0 * row_h + 9.0 * gap + 4.0);
+                let h = 10.0 * row_h + 9.0 * gap + 4.0;
+                // Give the nested scroll area an explicit height; otherwise the outer scroll area
+                // limits it to the remaining viewport height and only a couple of rows show.
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), h), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_height(h);
+                    egui::ScrollArea::vertical()
+                        .id_source(("task_files", &t.id))
+                        .max_height(h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| render_task_files(ui, p, t, &prefix));
+                });
+            } else {
+                render_task_files(ui, p, t, &prefix);
             }
-            scroll.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                for f in &t.files {
-                    task_file_row(ui, p, f, &prefix);
-                }
-            });
         });
 }
 
@@ -5428,6 +5434,10 @@ mod tests {
         assert_eq!(common_file_prefix(&eps), "Show.S01/");
         assert_eq!(common_file_prefix(&[mk("a.mkv"), mk("b.mkv")]), "");
         assert_eq!(common_file_prefix(&[]), "");
+        assert_eq!(
+            common_file_prefix(&[mk("release.nfo"), mk("Show.S01/ep01.mkv")]),
+            "Show.S01/"
+        );
     }
 
     #[test]
