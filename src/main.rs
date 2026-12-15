@@ -2226,31 +2226,32 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
 
 fn task_detail_row(ui: &mut Ui, p: &Pal, label: &str, value: &str) {
     let w = ui.available_width();
-    let label_w = (w * 0.24).clamp(120.0, 170.0);
+    let label_w = (w * 0.26).clamp(140.0, 190.0);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
-            vec2(label_w, 18.0),
+            vec2(label_w, 22.0),
             Layout::left_to_right(Align::Min),
             |ui| {
-                ui.label(RichText::new(label).size(12.5).color(p.muted_fg));
+                ui.label(RichText::new(label).size(13.0).color(p.muted_fg));
             },
         );
-        let value_w = (w - label_w - 8.0).max(120.0);
-        ui.allocate_ui_with_layout(vec2(value_w, 18.0), Layout::top_down(Align::Min), |ui| {
+        let value_w = (w - label_w - 12.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(value_w, 22.0), Layout::top_down(Align::Min), |ui| {
             ui.set_max_width(value_w);
-            ui.add(egui::Label::new(RichText::new(value).size(13.0).color(p.fg)).wrap(true));
+            ui.add(egui::Label::new(RichText::new(value).size(14.0).color(p.fg)).wrap(true));
         });
     });
 }
 
 fn tracker_status_text(s: &str) -> String {
-    match s.trim().to_ascii_lowercase().as_str() {
+    let low = s.trim().to_ascii_lowercase();
+    match low.as_str() {
         "" => "–".into(),
         "success" | "ok" => tr!("Sikeres", "Success").into(),
         "error" | "fail" | "failed" => tr!("Hiba", "Error").into(),
         "waiting" => tr!("Várakozik", "Waiting").into(),
         "updating" => tr!("Frissítés", "Updating").into(),
-        other => other.to_string(),
+        _ => s.trim().to_string(),
     }
 }
 
@@ -2262,8 +2263,168 @@ fn tracker_status_error(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "error" | "fail" | "failed")
 }
 
+/// Directory prefix shared by every file in a torrent, e.g. "Show.S01/" 
+fn common_file_prefix(files: &[TaskFile]) -> String {
+    let mut iter = files.iter().map(|f| f.filename.split('/').collect::<Vec<_>>());
+    let Some(first) = iter.next() else { return String::new() };
+    let mut common_len = first.len().saturating_sub(1);
+    for parts in iter {
+        let max = common_len.min(parts.len().saturating_sub(1));
+        let mut i = 0;
+        while i < max && first[i] == parts[i] {
+            i += 1;
+        }
+        common_len = i;
+    }
+    if common_len == 0 {
+        String::new()
+    } else {
+        format!("{}/", first[..common_len].join("/"))
+    }
+}
+
+fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
+    let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
+    let info_w = 130.0;
+    let name_w = (ui.available_width() - info_w).max(80.0);
+    let g = ellipsized(ui, short, FontId::new(13.0, FontFamily::Proportional), p.fg, name_w);
+    let (r, resp) = ui.allocate_exact_size(vec2(name_w, 22.0), Sense::hover());
+    ui.painter()
+        .galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.fg);
+    let _ = resp.on_hover_text(&f.filename);
+    let frac = if f.size > 0 {
+        (f.downloaded as f32 / f.size as f32).clamp(0.0, 1.0)
+    } else if f.downloaded > 0 {
+        1.0
+    } else {
+        0.0
+    };
+    let pct = (frac * 100.0).floor() as u32;
+    let info = if f.size > 0 && f.downloaded > 0 && f.downloaded < f.size {
+        format!("{} / {} · {}%", fmt_bytes(f.downloaded), fmt_bytes(f.size), pct)
+    } else if f.size > 0 {
+        format!("{} · {}%", fmt_bytes(f.size), pct)
+    } else {
+        fmt_bytes(f.downloaded)
+    };
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
+    });
+}
+
+fn task_files_section(ui: &mut Ui, p: &Pal, t: &Task) {
+    let prefix = common_file_prefix(&t.files);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(trf!("Fájlok ({})", "Files ({})", t.files.len()))
+                .font(bold(15.0))
+                .color(p.fg),
+        );
+        if !prefix.is_empty() {
+            let folder = prefix.trim_end_matches('/');
+            ui.label(muted(p, format!("· {}", folder))).on_hover_text(folder);
+        }
+    });
+    ui.add_space(2.0);
+    Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_source(("task_files", &t.id))
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if t.files.len() == 1 {
+                        task_file_row(ui, p, &t.files[0], &prefix);
+                    } else {
+                        let half = (t.files.len() + 1) / 2;
+                        ui.columns(2, |cols| {
+                            for (i, f) in t.files.iter().enumerate() {
+                                let col = if i < half { &mut cols[0] } else { &mut cols[1] };
+                                col.spacing_mut().item_spacing.y = 4.0;
+                                task_file_row(col, p, f, &prefix);
+                            }
+                        });
+                    }
+                });
+        });
+}
+
+fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(trf!("Trackerek ({})", "Trackers ({})", t.trackers.len()))
+                .font(bold(15.0))
+                .color(p.fg),
+        );
+    });
+    ui.add_space(2.0);
+    Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_source(("task_trackers", &t.id))
+                .max_height(170.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for k in &t.trackers {
+                        ui.horizontal(|ui| {
+                            let info_w = 170.0;
+                            let url_w = (ui.available_width() - info_w).max(120.0);
+                            let g = ellipsized(
+                                ui,
+                                &k.url,
+                                FontId::new(13.0, FontFamily::Proportional),
+                                p.fg,
+                                url_w,
+                            );
+                            let (r, resp) = ui.allocate_exact_size(vec2(url_w, 22.0), Sense::hover());
+                            ui.painter().galley(
+                                pos2(r.left(), r.center().y - g.size().y / 2.0),
+                                g,
+                                p.fg,
+                            );
+                            let _ = resp.on_hover_text(&k.url);
+                            let ok = tracker_status_ok(&k.status);
+                            let err = tracker_status_error(&k.status);
+                            let col = if ok {
+                                p.ok
+                            } else if err {
+                                p.destructive
+                            } else {
+                                p.muted_fg
+                            };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if k.seeds > 0 || k.peers > 0 {
+                                    ui.label(
+                                        RichText::new(format!("S:{} P:{}", k.seeds, k.peers))
+                                            .size(12.0)
+                                            .color(p.muted_fg),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(tracker_status_text(&k.status))
+                                        .font(bold(13.0))
+                                        .color(col),
+                                );
+                            });
+                        });
+                    }
+                });
+        });
+}
+
 /// All task details Download Station reports (destination, URL, timestamps, …)
 fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
+    ui.spacing_mut().item_spacing.y = 6.0;
     let dash = |s: &str| if s.trim().is_empty() { "–".to_string() } else { s.to_string() };
     let kind = if t.kind.is_empty() { "–".to_string() } else { t.kind.to_uppercase() };
     task_detail_row(ui, p, tr!("Fájlnév", "File name"), &dash(&t.title));
@@ -2281,114 +2442,17 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
     task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
 
     if !t.files.is_empty() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(trf!("Fájlok ({})", "Files ({})", t.files.len()))
-                .font(bold(13.5))
-                .color(p.fg),
-        );
-        egui::ScrollArea::vertical()
-            .id_source(("task_files", &t.id))
-            .max_height(180.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for f in &t.files {
-                    ui.horizontal(|ui| {
-                        let info_w = 175.0;
-                        let name_w = (ui.available_width() - info_w).max(120.0);
-                        let g = ellipsized(
-                            ui,
-                            &f.filename,
-                            FontId::new(12.5, FontFamily::Proportional),
-                            p.fg,
-                            name_w,
-                        );
-                        let (r, resp) = ui.allocate_exact_size(vec2(name_w, 20.0), Sense::hover());
-                        ui.painter().galley(
-                            pos2(r.left(), r.center().y - g.size().y / 2.0),
-                            g,
-                            p.fg,
-                        );
-                        let _ = resp.on_hover_text(&f.filename);
-                        let frac = if f.size > 0 {
-                            (f.downloaded as f32 / f.size as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let size_txt = if f.size > 0 {
-                            format!("{} / {}", fmt_bytes(f.downloaded), fmt_bytes(f.size))
-                        } else {
-                            fmt_bytes(f.downloaded)
-                        };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{}%", (frac * 100.0).floor() as u32))
-                                    .size(12.0)
-                                    .color(p.muted_fg),
-                            );
-                            ui.label(RichText::new(size_txt).size(12.0).color(p.muted_fg));
-                        });
-                    });
-                }
-            });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        task_files_section(ui, p, t);
     }
 
     if !t.trackers.is_empty() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(trf!("Trackerek ({})", "Trackers ({})", t.trackers.len()))
-                .font(bold(13.5))
-                .color(p.fg),
-        );
-        egui::ScrollArea::vertical()
-            .id_source(("task_trackers", &t.id))
-            .max_height(150.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for k in &t.trackers {
-                    ui.horizontal(|ui| {
-                        let info_w = 150.0;
-                        let url_w = (ui.available_width() - info_w).max(120.0);
-                        let g = ellipsized(
-                            ui,
-                            &k.url,
-                            FontId::new(12.0, FontFamily::Proportional),
-                            p.fg,
-                            url_w,
-                        );
-                        let (r, resp) = ui.allocate_exact_size(vec2(url_w, 20.0), Sense::hover());
-                        ui.painter().galley(
-                            pos2(r.left(), r.center().y - g.size().y / 2.0),
-                            g,
-                            p.fg,
-                        );
-                        let _ = resp.on_hover_text(&k.url);
-                        let ok = tracker_status_ok(&k.status);
-                        let err = tracker_status_error(&k.status);
-                        let col = if ok {
-                            p.ok
-                        } else if err {
-                            p.destructive
-                        } else {
-                            p.muted_fg
-                        };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if k.seeds > 0 || k.peers > 0 {
-                                ui.label(
-                                    RichText::new(format!("S:{} P:{}", k.seeds, k.peers))
-                                        .size(11.5)
-                                        .color(p.muted_fg),
-                                );
-                            }
-                            ui.label(
-                                RichText::new(tracker_status_text(&k.status))
-                                    .font(bold(12.0))
-                                    .color(col),
-                            );
-                        });
-                    });
-                }
-            });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        task_trackers_section(ui, p, t);
     }
 }
 
@@ -3565,7 +3629,7 @@ impl App {
                         row_act = Some((i, a));
                     }
                     if open {
-                        Frame::none().fill(p.faint).inner_margin(Margin::symmetric(24.0, 12.0)).show(ui, |ui| {
+                        Frame::none().fill(p.faint).inner_margin(Margin::symmetric(28.0, 18.0)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             task_detail(ui, p, t);
                             if t.status != "finished" {
@@ -5126,6 +5190,23 @@ mod tests {
         assert_eq!(fmt_ts(0), "–");
         assert!(!fmt_ts(1781000000).contains('–'));
         assert_ne!(task_eta(t), tr!("Nem áll rendelkezésre", "Not available"));
+    }
+
+    #[test]
+    fn torrent_common_prefix_is_stripped() {
+        let mk = |name: &str| TaskFile {
+            filename: name.into(),
+            size: 1,
+            downloaded: 0,
+        };
+        let eps = vec![
+            mk("Show.S01/ep01.mkv"),
+            mk("Show.S01/ep02.mkv"),
+            mk("Show.S01/Subs/ep01.srt"),
+        ];
+        assert_eq!(common_file_prefix(&eps), "Show.S01/");
+        assert_eq!(common_file_prefix(&[mk("a.mkv"), mk("b.mkv")]), "");
+        assert_eq!(common_file_prefix(&[]), "");
     }
 
     #[test]
