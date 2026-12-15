@@ -143,6 +143,159 @@ mod secret {
     pub fn delete(_key: &str) {}
 }
 
+// ───────────────────────── System tray (Windows; no-op elsewhere) ─────────────────────────
+
+mod tray {
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Action {
+        None,
+        Show,
+        PauseAll,
+        ResumeAll,
+        Quit,
+    }
+
+    #[cfg(windows)]
+    mod imp {
+        use super::Action;
+        use crate::is_en;
+        use std::sync::mpsc::{channel, Receiver};
+        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+        use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+        pub struct Tray {
+            icon: TrayIcon,
+            rx: Receiver<Action>,
+            status_item: MenuItem,
+            last_status: String,
+        }
+
+        impl Tray {
+            pub fn new(ctx: &eframe::egui::Context) -> Option<Self> {
+                let menu = Menu::new();
+                let show = MenuItem::with_id("show", tr!("SynoDash megjelenítése", "Show SynoDash"), true, None);
+                let status = MenuItem::with_id("status", "SynoDash", true, None);
+                let pause = MenuItem::with_id(
+                    "pause_all",
+                    tr!("Összes szüneteltetése", "Pause all"),
+                    true,
+                    None,
+                );
+                let resume = MenuItem::with_id(
+                    "resume_all",
+                    tr!("Összes folytatása", "Resume all"),
+                    true,
+                    None,
+                );
+                let quit = MenuItem::with_id("quit", tr!("Kilépés", "Quit"), true, None);
+                menu.append_items(&[
+                    &show,
+                    &status,
+                    &PredefinedMenuItem::separator(),
+                    &pause,
+                    &resume,
+                    &PredefinedMenuItem::separator(),
+                    &quit,
+                ])
+                .ok()?;
+
+                let icon = Icon::from_rgba(
+                    include_bytes!("../assets/icon_128.rgba").to_vec(),
+                    128,
+                    128,
+                )
+                .ok()?;
+                let icon = TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_icon(icon)
+                    .with_tooltip("SynoDash")
+                    .with_menu_on_left_click(false)
+                    .build()
+                    .ok()?;
+
+                let (tx, rx) = channel();
+                let click_tx = tx.clone();
+                let click_ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(ev) = TrayIconEvent::receiver().recv() {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            let _ = click_tx.send(Action::Show);
+                            click_ctx.request_repaint();
+                        }
+                    }
+                });
+
+                let menu_tx = tx;
+                let menu_ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(ev) = MenuEvent::receiver().recv() {
+                        let action = match ev.id.0.as_str() {
+                            "show" => Action::Show,
+                            "pause_all" => Action::PauseAll,
+                            "resume_all" => Action::ResumeAll,
+                            "quit" => Action::Quit,
+                            _ => Action::None,
+                        };
+                        if action != Action::None {
+                            let _ = menu_tx.send(action);
+                            menu_ctx.request_repaint();
+                        }
+                    }
+                });
+
+                Some(Tray {
+                    icon,
+                    rx,
+                    status_item: status,
+                    last_status: String::new(),
+                })
+            }
+
+            pub fn poll(&mut self) -> Action {
+                let mut out = Action::None;
+                while let Ok(a) = self.rx.try_recv() {
+                    if a != Action::None {
+                        out = a;
+                    }
+                }
+                out
+            }
+
+            pub fn set_status(&mut self, text: &str) {
+                if text != self.last_status {
+                    self.last_status = text.to_string();
+                    // Windows tray tooltips are limited in length; keep the first two lines
+                    let tip: String = text.lines().take(2).collect::<Vec<_>>().join("\n");
+                    let _ = self.icon.set_tooltip(Some(&tip));
+                    let first = text.lines().next().unwrap_or("SynoDash");
+                    self.status_item.set_text(first);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub struct Tray;
+    #[cfg(not(windows))]
+    impl Tray {
+        pub fn new(_ctx: &eframe::egui::Context) -> Option<Self> {
+            None
+        }
+        pub fn poll(&mut self) -> Action {
+            Action::None
+        }
+        pub fn set_status(&mut self, _text: &str) {}
+    }
+
+    #[cfg(windows)]
+    pub use imp::Tray;
+}
+
 // ───────────────────────── Synology API ─────────────────────────
 
 #[derive(Clone)]
@@ -1622,6 +1775,59 @@ fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, 
     Ok(format!("smb://{}/{}", host, rel.join("/")))
 }
 
+fn task_is_done_status(s: &str) -> bool {
+    matches!(s, "finished" | "seeding")
+}
+
+fn notify_download_done(title: &str) {
+    let summary = tr!("SynoDash – letöltés kész", "SynoDash – download finished").to_string();
+    let body = trf!("{} letöltődött.", "{} finished downloading.", title);
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("SynoDash")
+            .summary(&summary)
+            .body(&body)
+            .show();
+    });
+}
+
+/// Opens the downloaded file (single-file task) or the task's folder (multi-file torrent)
+fn open_downloaded(base: &str, default_host: &str, t: &Task) -> Result<String, String> {
+    let folder = resolve_folder(base, default_host, &t.dest)?;
+    let rel = if t.files.len() == 1 {
+        let f = t.files[0].filename.trim_matches('/');
+        let ok = !f.is_empty() && f.split('/').all(safe_segment);
+        ok.then_some(f)
+    } else if t.files.is_empty() {
+        let title = t.title.trim();
+        (!title.is_empty() && safe_segment(title)).then_some(title)
+    } else {
+        None
+    };
+    let target = if let Some(rel) = rel {
+        let mut p = folder.clone();
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            p = join_folder(&p, seg);
+        }
+        p
+    } else {
+        let title = t.title.trim();
+        if !title.is_empty() && safe_segment(title) {
+            join_folder(&folder, title)
+        } else {
+            folder.clone()
+        }
+    };
+    let target_thread = target.clone();
+    let fallback = folder;
+    std::thread::spawn(move || {
+        if open::that(&target_thread).is_err() {
+            let _ = open::that(&fallback);
+        }
+    });
+    Ok(target)
+}
+
 /// Opens the download in the system file manager: if the destination folder contains a folder
 /// named like the task (e.g. a torrent's folder), that one; if it's a single file, selects it;
 /// otherwise the destination folder.
@@ -1877,6 +2083,7 @@ enum Icon {
     Play,
     Trash,
     Folder,
+    Open,
     Stop,
     Restart,
     Update,
@@ -1997,6 +2204,27 @@ fn icon_button_at(
                 s,
             ));
         }
+        Icon::Open => {
+            // Arrow leaving a small box
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - 6.5, c.y - 2.0),
+                    pos2(c.x - 6.5, c.y + 6.5),
+                    pos2(c.x + 3.0, c.y + 6.5),
+                    pos2(c.x + 3.0, c.y - 1.0),
+                ],
+                s,
+            ));
+            painter.line_segment([pos2(c.x - 1.0, c.y + 1.0), pos2(c.x + 6.0, c.y - 6.0)], s);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + 1.5, c.y - 6.0),
+                    pos2(c.x + 6.0, c.y - 6.0),
+                    pos2(c.x + 6.0, c.y - 1.5),
+                ],
+                s,
+            ));
+        }
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2101,6 +2329,7 @@ enum RowAction {
     Resume,
     Delete,
     Folder,
+    Open,
     /// Toggle the multi-select checkbox of the row
     Select,
     /// Expanding/collapsing the row (speed chart)
@@ -2151,7 +2380,7 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
 
     let pad = 62.0;
     let (btn, gap) = (30.0, 4.0);
-    let btns_w = 4.0 * btn + 3.0 * gap;
+    let btns_w = 5.0 * btn + 4.0 * gap;
     let left_x = rect.left() + pad;
     let right_x = rect.right() - pad;
     let left_w = (right_x - btns_w - 16.0 - left_x).max(80.0);
@@ -2287,6 +2516,18 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         false,
     ) {
         act = Some(RowAction::Folder);
+    }
+    if icon_button_at(
+        ui,
+        p,
+        slot(4),
+        id("open"),
+        Icon::Open,
+        tr!("Letöltött fájl megnyitása", "Open downloaded file"),
+        task_has_files(t),
+        false,
+    ) {
+        act = Some(RowAction::Open);
     }
     if act.is_none() && row_resp.clicked() {
         act = Some(RowAction::Toggle);
@@ -2745,6 +2986,7 @@ struct App {
     tx: Sender<Cmd>,
     rx: Receiver<Event>,
     last_refresh: Instant,
+    tray: Option<tray::Tray>,
 }
 
 impl App {
@@ -2753,12 +2995,20 @@ impl App {
         let (ev_tx, ev_rx) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || worker(cmd_rx, ev_tx, ctx));
+        // Low-frequency repaint tick so background polling and notifications also work when
+        // the window is unfocused (without egui's broken repaint_after timer).
+        let tick_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            tick_ctx.request_repaint();
+        });
 
         let cfg = load_config();
         let cfg_remember = cfg.remember;
         set_lang_en(cfg.lang == "en");
         setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &Pal::new(cfg.dark), cfg.dark);
+        let tray = tray::Tray::new(&cc.egui_ctx);
 
         let mut app = App {
             metrics: Metrics::default(),
@@ -2814,6 +3064,7 @@ impl App {
             tx: cmd_tx,
             rx: ev_rx,
             last_refresh: Instant::now(),
+            tray,
         };
         // Automatic sign-in if the password is saved
         if app.remember && !app.host.trim().is_empty() && !app.user.trim().is_empty() {
@@ -2918,6 +3169,23 @@ impl App {
                     self.info(tr!("Kijelentkezve.", "Signed out."));
                 }
                 Event::Tasks(t) => {
+                    // Notify only on transitions to a finished/seeding state after an initial load
+                    let notify_titles: Vec<String> = if self.tasks_loaded {
+                        let old: HashMap<&str, &str> = self
+                            .tasks
+                            .iter()
+                            .map(|x| (x.id.as_str(), x.status.as_str()))
+                            .collect();
+                        t.iter()
+                            .filter_map(|x| {
+                                let prev = old.get(x.id.as_str())?;
+                                (!task_is_done_status(prev) && task_is_done_status(&x.status))
+                                    .then(|| x.title.clone())
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.metrics.begin();
                     let (mut down, mut up) = (0.0f32, 0.0f32);
                     for x in &t {
@@ -2934,6 +3202,9 @@ impl App {
                     self.selected.retain(|id| live.contains(id));
                     self.tasks = t;
                     self.tasks_loaded = true;
+                    for title in notify_titles {
+                        notify_download_done(&title);
+                    }
                 }
                 Event::Info(s) => self.info(s),
                 Event::Sys(s) => {
@@ -3169,6 +3440,47 @@ impl App {
         apply_theme(ctx, &Pal::new(dark), dark);
         save_config(&self.cfg);
     }
+
+    fn tray_status_text(&self) -> String {
+        if !self.logged_in {
+            return tr!("SynoDash – nincs bejelentkezve", "SynoDash – not signed in").into();
+        }
+        let active = self.tasks.iter().filter(|t| t.status == "downloading").count();
+        let paused = self.tasks.iter().filter(|t| t.status == "paused").count();
+        let down: u64 = self.tasks.iter().map(|t| t.speed_down).sum();
+        let up: u64 = self.tasks.iter().map(|t| t.speed_up).sum();
+        let mut s = if self.tasks.is_empty() {
+            tr!("SynoDash – nincs letöltés", "SynoDash – no downloads").to_string()
+        } else {
+            let mut h = trf!(
+                "SynoDash – {} aktív · ↓ {}/s",
+                "SynoDash – {} active · ↓ {}/s",
+                active,
+                fmt_bytes(down)
+            );
+            if up > 0 {
+                h += &format!(" ↑ {}/s", fmt_bytes(up));
+            }
+            if paused > 0 {
+                h += &trf!(" · {} szünetel", " · {} paused", paused);
+            }
+            h
+        };
+        if let Some(t) = self.tasks.iter().find(|t| t.status == "downloading") {
+            let pct = if t.size > 0 {
+                ((t.downloaded as f64 / t.size as f64) * 100.0).floor() as u32
+            } else {
+                0
+            };
+            let short: String = if t.title.chars().count() > 46 {
+                format!("{}…", t.title.chars().take(45).collect::<String>())
+            } else {
+                t.title.clone()
+            };
+            s.push_str(&format!("\n{} – {}%", short, pct));
+        }
+        s
+    }
 }
 
 impl eframe::App for App {
@@ -3218,12 +3530,57 @@ impl eframe::App for App {
             }
         }
 
-        // Only poll while the window is focused; when unfocused the app stays idle (no periodic
-        // repaint, no network/SSH requests). Focusing the window refreshes immediately.
+        // Refresh faster when focused; slower in the background so tray status and
+        // completion notifications keep working while the window is not focused.
         let focused = ctx.input(|i| i.focused);
-        if self.logged_in && focused && self.last_refresh.elapsed() > Duration::from_secs(3) {
+        let refresh_every = if focused { 3 } else { 10 };
+        if self.logged_in && self.last_refresh.elapsed() > Duration::from_secs(refresh_every) {
             let _ = self.tx.send(Cmd::Refresh);
             self.last_refresh = Instant::now();
+        }
+
+        // Tray icon: update the tooltip/status line and handle clicks/menu actions
+        let tray_status = self.tray_status_text();
+        let tray_action = if let Some(tray) = self.tray.as_mut() {
+            tray.set_status(&tray_status);
+            tray.poll()
+        } else {
+            tray::Action::None
+        };
+        match tray_action {
+            tray::Action::Show => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            tray::Action::PauseAll => {
+                if self.logged_in {
+                    let ids: Vec<String> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| can_pause(&t.status))
+                        .map(|t| t.id.clone())
+                        .collect();
+                    if !ids.is_empty() {
+                        let _ = self.tx.send(Cmd::Pause(ids));
+                    }
+                }
+            }
+            tray::Action::ResumeAll => {
+                if self.logged_in {
+                    let ids: Vec<String> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| can_resume(&t.status) || can_seed(t))
+                        .map(|t| t.id.clone())
+                        .collect();
+                    if !ids.is_empty() {
+                        let _ = self.tx.send(Cmd::Resume(ids));
+                    }
+                }
+            }
+            tray::Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            tray::Action::None => {}
         }
         // For the history we also collect data in the background (less often if the NAS tab isn't open)
         let sys_every = if self.tab == Tab::System { 5 } else { 15 };
@@ -4005,6 +4362,10 @@ impl App {
                 }
                 RowAction::Folder => match open_folder(&self.smb_host, &host_of(&self.base_url()), &t.dest, &t.title) {
                     Ok(path) => self.info(trf!("Mappa megnyitva: {}", "Folder opened: {}", path)),
+                    Err(e) => self.error(e),
+                },
+                RowAction::Open => match open_downloaded(&self.smb_host, &host_of(&self.base_url()), t) {
+                    Ok(path) => self.info(trf!("Megnyitva: {}", "Opened: {}", path)),
                     Err(e) => self.error(e),
                 },
             }

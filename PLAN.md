@@ -11,8 +11,10 @@ telemetry.
 - Rust + eframe/egui desktop app with an English/Hungarian UI.
 - Windows x86_64, Linux x86_64 and macOS Apple Silicon builds in CI.
 - Download Station task management: add links/magnets, upload `.torrent` files,
-  list, pause, resume, stop and delete tasks with optional files; expandable task
-  details (destination, username, URL, timestamps, ETA).
+  list, pause, resume, stop and delete tasks with optional files, open downloaded
+  files, multi-select batch actions, completion notifications and a Windows tray
+  icon; expandable task details (destination, username, URL, timestamps, ETA,
+  files, trackers).
 - NAS dashboard: load, memory, network, disk and temperature charts, volumes,
   disks, Docker containers and S.M.A.R.T. data.
 - DSM maintenance over SSH: update checks, package upgrades, container
