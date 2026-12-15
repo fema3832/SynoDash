@@ -156,6 +156,21 @@ struct Creds {
 }
 
 #[derive(Clone, Debug)]
+struct TaskFile {
+    filename: String,
+    size: u64,
+    downloaded: u64,
+}
+
+#[derive(Clone, Debug)]
+struct TaskTracker {
+    url: String,
+    status: String,
+    seeds: u64,
+    peers: u64,
+}
+
+#[derive(Clone, Debug)]
 struct Task {
     id: String,
     title: String,
@@ -178,6 +193,10 @@ struct Task {
     completed_time: i64,
     /// Total uploaded bytes
     uploaded: u64,
+    /// Files contained by the task (torrent contents)
+    files: Vec<TaskFile>,
+    /// Trackers with the last announce status (BT tasks)
+    trackers: Vec<TaskTracker>,
 }
 
 #[derive(Debug)]
@@ -341,6 +360,27 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
         for t in arr {
             let det = &t["additional"]["detail"];
             let tr = &t["additional"]["transfer"];
+            let mut files = Vec::new();
+            if let Some(arr) = t["additional"]["file"].as_array() {
+                for f in arr {
+                    files.push(TaskFile {
+                        filename: f["filename"].as_str().unwrap_or("").to_string(),
+                        size: num(&f["size"]).unwrap_or(0),
+                        downloaded: num(&f["size_downloaded"]).unwrap_or(0),
+                    });
+                }
+            }
+            let mut trackers = Vec::new();
+            if let Some(arr) = t["additional"]["tracker"].as_array() {
+                for k in arr {
+                    trackers.push(TaskTracker {
+                        url: k["url"].as_str().unwrap_or("").to_string(),
+                        status: k["status"].as_str().unwrap_or("").to_string(),
+                        seeds: num(&k["seeds"]).unwrap_or(0),
+                        peers: num(&k["peers"]).unwrap_or(0),
+                    });
+                }
+            }
             out.push(Task {
                 id: t["id"].as_str().unwrap_or("").to_string(),
                 title: t["title"].as_str().unwrap_or("").to_string(),
@@ -356,6 +396,8 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
                 username: det["username"].as_str().unwrap_or("").to_string(),
                 create_time: num(&det["create_time"]).unwrap_or(0) as i64,
                 completed_time: num(&det["completed_time"]).unwrap_or(0) as i64,
+                files,
+                trackers,
             });
         }
     }
@@ -493,7 +535,7 @@ impl Session {
                 ("api", "SYNO.DownloadStation.Task".into()),
                 ("version", "1".into()),
                 ("method", "list".into()),
-                ("additional", "detail,transfer".into()),
+                ("additional", "detail,transfer,file,tracker".into()),
             ],
         )?;
         Ok(parse_tasks(&data))
@@ -2201,6 +2243,25 @@ fn task_detail_row(ui: &mut Ui, p: &Pal, label: &str, value: &str) {
     });
 }
 
+fn tracker_status_text(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" => "–".into(),
+        "success" | "ok" => tr!("Sikeres", "Success").into(),
+        "error" | "fail" | "failed" => tr!("Hiba", "Error").into(),
+        "waiting" => tr!("Várakozik", "Waiting").into(),
+        "updating" => tr!("Frissítés", "Updating").into(),
+        other => other.to_string(),
+    }
+}
+
+fn tracker_status_ok(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "success" | "ok")
+}
+
+fn tracker_status_error(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "error" | "fail" | "failed")
+}
+
 /// All task details Download Station reports (destination, URL, timestamps, …)
 fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
     let dash = |s: &str| if s.trim().is_empty() { "–".to_string() } else { s.to_string() };
@@ -2218,6 +2279,117 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
         task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
     }
     task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
+
+    if !t.files.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(trf!("Fájlok ({})", "Files ({})", t.files.len()))
+                .font(bold(13.5))
+                .color(p.fg),
+        );
+        egui::ScrollArea::vertical()
+            .id_source(("task_files", &t.id))
+            .max_height(180.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for f in &t.files {
+                    ui.horizontal(|ui| {
+                        let info_w = 175.0;
+                        let name_w = (ui.available_width() - info_w).max(120.0);
+                        let g = ellipsized(
+                            ui,
+                            &f.filename,
+                            FontId::new(12.5, FontFamily::Proportional),
+                            p.fg,
+                            name_w,
+                        );
+                        let (r, resp) = ui.allocate_exact_size(vec2(name_w, 20.0), Sense::hover());
+                        ui.painter().galley(
+                            pos2(r.left(), r.center().y - g.size().y / 2.0),
+                            g,
+                            p.fg,
+                        );
+                        let _ = resp.on_hover_text(&f.filename);
+                        let frac = if f.size > 0 {
+                            (f.downloaded as f32 / f.size as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let size_txt = if f.size > 0 {
+                            format!("{} / {}", fmt_bytes(f.downloaded), fmt_bytes(f.size))
+                        } else {
+                            fmt_bytes(f.downloaded)
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", (frac * 100.0).floor() as u32))
+                                    .size(12.0)
+                                    .color(p.muted_fg),
+                            );
+                            ui.label(RichText::new(size_txt).size(12.0).color(p.muted_fg));
+                        });
+                    });
+                }
+            });
+    }
+
+    if !t.trackers.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(trf!("Trackerek ({})", "Trackers ({})", t.trackers.len()))
+                .font(bold(13.5))
+                .color(p.fg),
+        );
+        egui::ScrollArea::vertical()
+            .id_source(("task_trackers", &t.id))
+            .max_height(150.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for k in &t.trackers {
+                    ui.horizontal(|ui| {
+                        let info_w = 150.0;
+                        let url_w = (ui.available_width() - info_w).max(120.0);
+                        let g = ellipsized(
+                            ui,
+                            &k.url,
+                            FontId::new(12.0, FontFamily::Proportional),
+                            p.fg,
+                            url_w,
+                        );
+                        let (r, resp) = ui.allocate_exact_size(vec2(url_w, 20.0), Sense::hover());
+                        ui.painter().galley(
+                            pos2(r.left(), r.center().y - g.size().y / 2.0),
+                            g,
+                            p.fg,
+                        );
+                        let _ = resp.on_hover_text(&k.url);
+                        let ok = tracker_status_ok(&k.status);
+                        let err = tracker_status_error(&k.status);
+                        let col = if ok {
+                            p.ok
+                        } else if err {
+                            p.destructive
+                        } else {
+                            p.muted_fg
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if k.seeds > 0 || k.peers > 0 {
+                                ui.label(
+                                    RichText::new(format!("S:{} P:{}", k.seeds, k.peers))
+                                        .size(11.5)
+                                        .color(p.muted_fg),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(tracker_status_text(&k.status))
+                                    .font(bold(12.0))
+                                    .color(col),
+                            );
+                        });
+                    });
+                }
+            });
+    }
 }
 
 // ───────────────────────── Application ─────────────────────────
@@ -4860,6 +5032,8 @@ fn main() -> Result<(), eframe::Error> {
                 width: 128,
                 height: 128,
             }),
+        // The app stores its own dark/light choice; system theme events must not override it
+        follow_system_theme: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -4906,7 +5080,24 @@ mod tests {
                         "size_uploaded": 200,
                         "speed_download": 100,
                         "speed_upload": 50
-                    }
+                    },
+                    "file": [{
+                        "filename": "movie.mkv",
+                        "size": "123456",
+                        "size_downloaded": "1000",
+                        "priority": "normal"
+                    }],
+                    "tracker": [{
+                        "url": "udp://tracker.example.test:1337/announce",
+                        "status": "Success",
+                        "seeds": 12,
+                        "peers": 3
+                    }, {
+                        "url": "https://bad.example.test/announce",
+                        "status": "Error",
+                        "seeds": 0,
+                        "peers": 0
+                    }]
                 }
             }]
         }"#).unwrap();
@@ -4923,6 +5114,15 @@ mod tests {
         assert_eq!(t.username, "demo");
         assert_eq!(t.create_time, 1781000000);
         assert_eq!(t.completed_time, 0);
+        assert_eq!(t.files.len(), 1);
+        assert_eq!(t.files[0].filename, "movie.mkv");
+        assert_eq!(t.files[0].size, 123456);
+        assert_eq!(t.files[0].downloaded, 1000);
+        assert_eq!(t.trackers.len(), 2);
+        assert_eq!(t.trackers[0].seeds, 12);
+        assert_eq!(t.trackers[0].peers, 3);
+        assert!(tracker_status_ok(&t.trackers[0].status));
+        assert!(tracker_status_error(&t.trackers[1].status));
         assert_eq!(fmt_ts(0), "–");
         assert!(!fmt_ts(1781000000).contains('–'));
         assert_ne!(task_eta(t), tr!("Nem áll rendelkezésre", "Not available"));
@@ -4947,6 +5147,14 @@ mod tests {
             create_time: 1781000000,
             completed_time: 1781000600,
             uploaded: 500,
+            files: vec![
+                TaskFile { filename: "movie.mkv".into(), size: 123456, downloaded: 123456 },
+                TaskFile { filename: "sample.txt".into(), size: 100, downloaded: 0 },
+            ],
+            trackers: vec![
+                TaskTracker { url: "udp://tracker.example.test:1337/announce".into(), status: "Success".into(), seeds: 12, peers: 3 },
+                TaskTracker { url: "https://bad.example.test/announce".into(), status: "Error".into(), seeds: 0, peers: 0 },
+            ],
         };
         let mut f = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {
