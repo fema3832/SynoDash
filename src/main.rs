@@ -2310,33 +2310,35 @@ fn file_type_color(name: &str, p: &Pal) -> Color32 {
 }
 
 fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
-    let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
-    let info_w = 180.0;
-    let gap = ui.spacing().item_spacing.x;
-    let name_w = (ui.available_width() - info_w - gap).max(120.0);
-    let col = file_type_color(short, p);
-    let g = ellipsized(ui, short, FontId::new(13.0, FontFamily::Proportional), col, name_w);
-    let (r, resp) = ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
-    ui.painter()
-        .galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, col);
-    let _ = resp.on_hover_text(&f.filename);
-    let frac = if f.size > 0 {
-        (f.downloaded as f32 / f.size as f32).clamp(0.0, 1.0)
-    } else if f.downloaded > 0 {
-        1.0
-    } else {
-        0.0
-    };
-    let pct = (frac * 100.0).floor() as u32;
-    let info = if f.size > 0 && f.downloaded > 0 && f.downloaded < f.size {
-        format!("{} / {} · {}%", fmt_bytes(f.downloaded), fmt_bytes(f.size), pct)
-    } else if f.size > 0 {
-        format!("{} · {}%", fmt_bytes(f.size), pct)
-    } else {
-        fmt_bytes(f.downloaded)
-    };
-    ui.allocate_ui_with_layout(vec2(info_w, 24.0), Layout::right_to_left(Align::Center), |ui| {
-        ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
+    ui.horizontal(|ui| {
+        let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
+        let info_w = 180.0;
+        let gap = ui.spacing().item_spacing.x;
+        let name_w = (ui.available_width() - info_w - gap).max(120.0);
+        let col = file_type_color(short, p);
+        let g = ellipsized(ui, short, FontId::new(13.0, FontFamily::Proportional), col, name_w);
+        let (r, resp) = ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
+        ui.painter()
+            .galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, col);
+        let _ = resp.on_hover_text(&f.filename);
+        let frac = if f.size > 0 {
+            (f.downloaded as f32 / f.size as f32).clamp(0.0, 1.0)
+        } else if f.downloaded > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let pct = (frac * 100.0).floor() as u32;
+        let info = if f.size > 0 && f.downloaded > 0 && f.downloaded < f.size {
+            format!("{} / {} · {}%", fmt_bytes(f.downloaded), fmt_bytes(f.size), pct)
+        } else if f.size > 0 {
+            format!("{} · {}%", fmt_bytes(f.size), pct)
+        } else {
+            fmt_bytes(f.downloaded)
+        };
+        ui.allocate_ui_with_layout(vec2(info_w, 24.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
+        });
     });
 }
 
