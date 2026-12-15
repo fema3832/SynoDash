@@ -3500,12 +3500,19 @@ impl App {
             .map(|t| t.id.clone())
             .collect();
         let (mut do_pause, mut do_resume, mut do_delete, mut clear) = (false, false, false, false);
+        // Align the bar with the centered content/cards (same side margin + card padding)
+        let side = ((ctx.screen_rect().width() - 960.0) / 2.0).max(20.0);
         egui::TopBottomPanel::bottom("selection_bar")
             .frame(
                 Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+                    .inner_margin(Margin {
+                        left: side + 16.0,
+                        right: side + 16.0,
+                        top: 10.0,
+                        bottom: 10.0,
+                    }),
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
