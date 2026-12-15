@@ -180,6 +180,7 @@ struct Task {
     uploaded: u64,
 }
 
+#[derive(Debug)]
 enum ApiErr {
     Code(i64),
     Other(String),
@@ -512,22 +513,26 @@ impl Session {
     }
 
     fn create_torrent_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
-        let mut form = reqwest::blocking::multipart::Form::new()
-            .text("api", "SYNO.DownloadStation.Task")
-            .text("version", "1")
-            .text("method", "create")
-            .text("_sid", self.sid.clone())
-            .part(
-                "file",
-                reqwest::blocking::multipart::Part::bytes(bytes.to_vec()).file_name(filename.to_string()),
-            );
+        // Download Station requires the file part to be the only multipart POST data;
+        // all other parameters must be passed in the query string (Create limitations).
+        let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
+            .file_name(filename.to_string())
+            .mime_str("application/x-bittorrent")
+            .map_err(|e| ApiErr::Other(e.to_string()))?;
+        let mut params: Vec<(&str, String)> = vec![
+            ("api", "SYNO.DownloadStation.Task".into()),
+            ("version", "1".into()),
+            ("method", "create".into()),
+            ("_sid", self.sid.clone()),
+        ];
         if !dest.trim().is_empty() {
-            form = form.text("destination", dest.trim().to_string());
+            params.push(("destination", dest.trim().to_string()));
         }
         let resp = self
             .http
             .post(format!("{}/webapi/DownloadStation/task.cgi", self.creds.base))
-            .multipart(form)
+            .query(&params)
+            .multipart(reqwest::blocking::multipart::Form::new().part("file", part))
             .send()
             .map_err(|e| ApiErr::Other(trf!("Kapcsolódási hiba: {}", "Connection error: {}", e)))?;
         let body = resp
@@ -3064,84 +3069,158 @@ impl App {
 
     fn downloads_ui(&mut self, ui: &mut Ui, p: &Pal) {
         // New download
-        let mut add_clicked = false;
+        let mut add_links = false;
+        let mut upload_torrents = false;
         let mut pick_torrents = false;
+        let has_torrents = !self.torrents.is_empty();
+        let up_label = if has_torrents {
+            trf!("Torrentek feltöltése ({})", "Upload torrents ({})", self.torrents.len())
+        } else {
+            tr!("Torrentek feltöltése", "Upload torrents").to_string()
+        };
         card(ui, p, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(RichText::new(tr!("Új letöltés", "New download")).font(bold(15.0)).color(p.fg));
             ui.label(muted(
                 p,
                 tr!(
-                    "Egy link vagy magnet soronként, és/vagy válassz .torrent fájlt (húzd ide is).",
-                    "One link or magnet per line, and/or choose a .torrent file (or drag it here)."
+                    "Linkek/magnetek vagy torrent fájlok hozzáadása a Download Station-höz.",
+                    "Add links/magnets or torrent files to Download Station."
                 ),
             ));
             ui.add_space(2.0);
-            ui.add(
-                TextEdit::multiline(&mut self.links)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(tr!("https://…  vagy  magnet:?xt=…", "https://…  or  magnet:?xt=…"))
-                    .margin(vec2(10.0, 8.0)),
-            );
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                if button(
-                    ui,
-                    p,
-                    tr!("Torrent fájl kiválasztása…", "Choose torrent file…"),
-                    Variant::Outline,
-                    true,
-                    false,
-                )
-                .on_hover_text(tr!(
-                    "Egy vagy több helyi .torrent fájl kiválasztása feltöltéshez",
-                    "Choose one or more local .torrent files to upload"
-                ))
-                .clicked()
-                {
-                    pick_torrents = true;
-                }
-                if !self.torrents.is_empty() {
-                    ui.label(muted(
-                        p,
-                        trf!("{} fájl kiválasztva", "{} file(s) selected", self.torrents.len()),
-                    ));
-                }
-            });
-            if !self.torrents.is_empty() {
-                let mut remove_idx: Option<usize> = None;
-                for (i, path) in self.torrents.iter().enumerate() {
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("?")
-                        .to_string();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("• {}", name)).size(13.0).color(p.fg))
-                            .on_hover_text(path.display().to_string());
-                        if button(ui, p, tr!("Eltávolítás", "Remove"), Variant::Ghost, true, false).clicked() {
-                            remove_idx = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove_idx {
-                    self.torrents.remove(i);
-                }
-            }
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.dest)
-                        .hint_text(tr!("Célmappa (opcionális), pl. letoltesek/film", "Destination folder (optional), e.g. downloads/movies"))
-                        .desired_width(320.0)
+            ui.columns(2, |cols| {
+                // Left column: links and magnets
+                cols[0].spacing_mut().item_spacing.y = 6.0;
+                cols[0].label(RichText::new(tr!("Link / magnet", "Link / magnet")).font(bold(13.0)).color(p.fg));
+                cols[0].add(
+                    TextEdit::multiline(&mut self.links)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(tr!("https://…  vagy  magnet:?xt=…", "https://…  or  magnet:?xt=…"))
                         .margin(vec2(10.0, 8.0)),
                 );
-                let has = !self.links.trim().is_empty() || !self.torrents.is_empty();
-                if button(ui, p, tr!("Hozzáadás", "Add"), Variant::Primary, has, false).on_hover_text(tr!("A megadott linkek/magnetek és torrent fájlok elküldése a Download Station-nek", "Send the given links/magnets and torrent files to Download Station")).clicked() {
-                    add_clicked = true;
+                let has_links = !self.links.trim().is_empty();
+                if button(&mut cols[0], p, tr!("Linkek hozzáadása", "Add links"), Variant::Primary, has_links, false)
+                    .on_hover_text(tr!(
+                        "A megadott linkek/magnetek elküldése a Download Station-nek",
+                        "Send the given links/magnets to Download Station"
+                    ))
+                    .clicked()
+                {
+                    add_links = true;
                 }
+
+                // Right column: torrent files
+                cols[1].spacing_mut().item_spacing.y = 6.0;
+                cols[1].label(RichText::new(tr!("Torrent fájl", "Torrent file")).font(bold(13.0)).color(p.fg));
+                Frame::none()
+                    .fill(p.faint)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(&mut cols[1], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            if button(
+                                ui,
+                                p,
+                                tr!("Fájl kiválasztása…", "Choose file…"),
+                                Variant::Outline,
+                                true,
+                                false,
+                            )
+                            .on_hover_text(tr!(
+                                "Egy vagy több helyi .torrent fájl kiválasztása feltöltéshez",
+                                "Choose one or more local .torrent files to upload"
+                            ))
+                            .clicked()
+                            {
+                                pick_torrents = true;
+                            }
+                            ui.label(muted(p, tr!("vagy húzd ide a .torrent fájlt", "or drop a .torrent file here")));
+                        });
+                        if !self.torrents.is_empty() {
+                            ui.add_space(2.0);
+                            ui.label(muted(
+                                p,
+                                trf!("{} fájl kiválasztva", "{} file(s) selected", self.torrents.len()),
+                            ));
+                            let mut remove_idx: Option<usize> = None;
+                            egui::ScrollArea::vertical()
+                                .id_source("torrent_list")
+                                .max_height(132.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (i, path) in self.torrents.iter().enumerate() {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("?")
+                                            .to_string();
+                                        ui.horizontal(|ui| {
+                                            let name_w = (ui.available_width() - 30.0).max(60.0);
+                                            let g = ellipsized(
+                                                ui,
+                                                &name,
+                                                FontId::new(12.5, FontFamily::Proportional),
+                                                p.fg,
+                                                name_w,
+                                            );
+                                            let (r, resp) = ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
+                                            ui.painter().galley(
+                                                pos2(r.left(), r.center().y - g.size().y / 2.0),
+                                                g,
+                                                p.fg,
+                                            );
+                                            let _ = resp.on_hover_text(path.display().to_string());
+                                            let (_, br) = ui.allocate_space(vec2(24.0, 24.0));
+                                            if icon_button_at(
+                                                ui,
+                                                p,
+                                                br,
+                                                ui.id().with(("rm_torrent", i)),
+                                                Icon::Trash,
+                                                tr!("Eltávolítás", "Remove"),
+                                                true,
+                                                true,
+                                            ) {
+                                                remove_idx = Some(i);
+                                            }
+                                        });
+                                    }
+                                });
+                            if let Some(i) = remove_idx {
+                                self.torrents.remove(i);
+                            }
+                        }
+                        ui.add_space(4.0);
+                        if button(ui, p, &up_label, Variant::Primary, has_torrents, false)
+                            .on_hover_text(tr!(
+                                "A kiválasztott torrent fájlok feltöltése a Download Station-be",
+                                "Upload the selected torrent files to Download Station"
+                            ))
+                            .clicked()
+                        {
+                            upload_torrents = true;
+                        }
+                    });
             });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(tr!("Célmappa (opcionális)", "Destination folder (optional)"))
+                    .font(bold(13.0))
+                    .color(p.fg),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.dest)
+                    .hint_text(tr!(
+                        "pl. letoltesek/film – üresen a Download Station alapértelmezett mappája",
+                        "e.g. downloads/movies – leave empty for Download Station's default folder"
+                    ))
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(10.0, 8.0)),
+            );
         });
         if pick_torrents {
             if let Some(paths) = rfd::FileDialog::new()
@@ -3277,17 +3356,22 @@ impl App {
         });
 
         // Executing actions
-        if add_clicked {
+        if add_links {
             let uris: Vec<String> = self
                 .links
                 .lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
-            let files = std::mem::take(&mut self.torrents);
-            if !uris.is_empty() || !files.is_empty() {
-                let _ = self.tx.send(Cmd::Add { uris, files, dest: self.dest.clone() });
+            if !uris.is_empty() {
+                let _ = self.tx.send(Cmd::Add { uris, files: Vec::new(), dest: self.dest.clone() });
                 self.links.clear();
+            }
+        }
+        if upload_torrents {
+            let files = std::mem::take(&mut self.torrents);
+            if !files.is_empty() {
+                let _ = self.tx.send(Cmd::Add { uris: Vec::new(), files, dest: self.dest.clone() });
             }
         }
         if refresh {
@@ -4807,6 +4891,80 @@ mod tests {
         for _ in 0..2 {
             let _ = frame(&ctx, vec2(1000.0, 680.0), None, &mut f);
         }
+    }
+
+    #[test]
+    fn torrent_upload_sends_file_only_in_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "connection closed before headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            assert!(!headers.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+            let content_len: usize = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[header_end..].to_vec();
+            let payload = r#"{"success":true,"data":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            (headers, body)
+        });
+        let s = Session {
+            http: build_http(false).unwrap(),
+            creds: Creds {
+                base: format!("http://{}", addr),
+                user: "demo".into(),
+                pass: "secret".into(),
+                otp: String::new(),
+                did: String::new(),
+                insecure: false,
+            },
+            sid: "sid123".into(),
+            did: None,
+        };
+        let r = s.create_torrent_once("movie.torrent", b"d4:infod4:name3:abc", "video/film");
+        assert!(r.is_ok(), "{:?}", r.err());
+        let (headers, body) = handle.join().unwrap();
+        let request_line = headers.lines().next().unwrap();
+        assert!(request_line.contains("/webapi/DownloadStation/task.cgi?"));
+        assert!(request_line.contains("api=SYNO.DownloadStation.Task"));
+        assert!(request_line.contains("version=1"));
+        assert!(request_line.contains("method=create"));
+        assert!(request_line.contains("_sid=sid123"));
+        assert!(request_line.contains("destination=video%2Ffilm"));
+        let body_s = String::from_utf8_lossy(&body);
+        assert_eq!(body_s.matches("; name=\"").count(), 1, "body: {}", body_s);
+        assert!(body_s.contains("; name=\"file\""));
+        assert!(body_s.contains("filename=\"movie.torrent\""));
+        assert!(!body_s.contains("; name=\"api\""));
     }
 
     #[test]
