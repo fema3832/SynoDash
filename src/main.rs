@@ -2284,19 +2284,27 @@ fn common_file_prefix(files: &[TaskFile]) -> String {
 }
 
 fn file_type_color(name: &str, p: &Pal) -> Color32 {
+    let dark = p.fg.r() > 128;
+    let c = |dark_rgb: (u8, u8, u8), light: Color32| {
+        if dark {
+            Color32::from_rgb(dark_rgb.0, dark_rgb.1, dark_rgb.2)
+        } else {
+            light
+        }
+    };
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
         "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "ts" | "m2ts" | "webm" | "flv" | "mpg"
-        | "mpeg" | "divx" | "3gp" => pal_color(0),
-        "srt" | "sub" | "ass" | "ssa" | "vtt" | "idx" | "sup" => pal_color(2),
-        "mp3" | "flac" | "aac" | "m4a" | "ogg" | "wav" | "opus" | "wma" | "ac3" | "dts" => pal_color(3),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" => pal_color(6),
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => pal_color(8),
-        "nfo" | "txt" | "md" | "url" | "log" | "cue" | "sfv" | "md5" => pal_color(5),
-        "exe" | "msi" | "bat" | "cmd" | "sh" | "apk" | "dmg" | "iso" => pal_color(4),
+        | "mpeg" | "divx" | "3gp" => c((96, 165, 250), pal_color(0)),
+        "srt" | "sub" | "ass" | "ssa" | "vtt" | "idx" | "sup" => c((251, 191, 36), pal_color(2)),
+        "mp3" | "flac" | "aac" | "m4a" | "ogg" | "wav" | "opus" | "wma" | "ac3" | "dts" => c((192, 132, 252), pal_color(3)),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" => c((244, 114, 182), pal_color(6)),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => c((251, 146, 60), pal_color(8)),
+        "nfo" | "txt" | "md" | "url" | "log" | "cue" | "sfv" | "md5" => c((34, 211, 238), pal_color(5)),
+        "exe" | "msi" | "bat" | "cmd" | "sh" | "apk" | "dmg" | "iso" => c((248, 113, 113), pal_color(4)),
         _ => p.muted_fg,
     }
 }
@@ -2304,7 +2312,8 @@ fn file_type_color(name: &str, p: &Pal) -> Color32 {
 fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
     let short = f.filename.strip_prefix(prefix).unwrap_or(&f.filename);
     let info_w = 180.0;
-    let name_w = (ui.available_width() - info_w).max(120.0);
+    let gap = ui.spacing().item_spacing.x;
+    let name_w = (ui.available_width() - info_w - gap).max(120.0);
     let col = file_type_color(short, p);
     let g = ellipsized(ui, short, FontId::new(13.0, FontFamily::Proportional), col, name_w);
     let (r, resp) = ui.allocate_exact_size(vec2(name_w, 24.0), Sense::hover());
@@ -2326,7 +2335,7 @@ fn task_file_row(ui: &mut Ui, p: &Pal, f: &TaskFile, prefix: &str) {
     } else {
         fmt_bytes(f.downloaded)
     };
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(info_w, 24.0), Layout::right_to_left(Align::Center), |ui| {
         ui.label(RichText::new(info).size(12.5).color(p.muted_fg));
     });
 }
@@ -2394,7 +2403,8 @@ fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
                     for k in &t.trackers {
                         ui.horizontal(|ui| {
                             let info_w = 170.0;
-                            let url_w = (ui.available_width() - info_w).max(120.0);
+                            let gap = ui.spacing().item_spacing.x;
+                            let url_w = (ui.available_width() - info_w - gap).max(120.0);
                             let g = ellipsized(
                                 ui,
                                 &k.url,
@@ -2418,7 +2428,7 @@ fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
                             } else {
                                 p.muted_fg
                             };
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(vec2(info_w, 22.0), Layout::right_to_left(Align::Center), |ui| {
                                 if k.seeds > 0 || k.peers > 0 {
                                     ui.label(
                                         RichText::new(format!("S:{} P:{}", k.seeds, k.peers))
