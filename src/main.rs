@@ -2006,6 +2006,17 @@ fn icon_button_at(
     enabled && clicked
 }
 
+/// Spinner that stops animating (and requesting repaints) while the window is unfocused
+fn loading_spinner(ui: &mut Ui, size: f32, color: Color32) {
+    if ui.ctx().input(|i| i.focused) {
+        ui.add(egui::Spinner::new().size(size).color(color));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        ui.painter()
+            .circle_stroke(rect.center(), (size * 0.3).max(4.0), Stroke::new(2.0_f32, color));
+    }
+}
+
 /// Non-interactive label with the same 34 px row geometry as `button`, so their texts align
 fn flat_label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
@@ -3035,6 +3046,7 @@ impl App {
                 }
                 Event::Error(s) => {
                     self.connecting = false;
+                    self.tasks_loaded = true;
                     self.error(s);
                 }
             }
@@ -3160,6 +3172,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Pal::new(self.dark).bg.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
@@ -3294,13 +3310,11 @@ impl App {
     fn loading_ui(&mut self, ui: &mut Ui, p: &Pal) {
         ui.add_space(120.0);
         ui.vertical_centered(|ui| {
-            ui.add(egui::Spinner::new().size(32.0).color(p.fg));
+            loading_spinner(ui, 32.0, p.fg);
             ui.add_space(12.0);
             ui.label(RichText::new(tr!("Kapcsolódás a NAS-hoz…", "Connecting to the NAS…")).font(bold(16.0)).color(p.fg));
             ui.label(muted(p, self.host.trim().to_string()));
         });
-        // Keep repainting because of the spinning icon
-        ui.ctx().request_repaint();
     }
 
     fn login_ui(&mut self, ui: &mut Ui, p: &Pal) {
@@ -3862,7 +3876,7 @@ impl App {
                 ui.add_space(28.0);
                 ui.vertical_centered(|ui| {
                     if !loaded {
-                        ui.add(egui::Spinner::new().size(24.0).color(p.fg));
+                        loading_spinner(ui, 24.0, p.fg);
                         ui.label(muted(p, tr!("Letöltések betöltése…", "Loading downloads…")));
                     } else if tasks.is_empty() {
                         ui.label(RichText::new(tr!("Még nincs letöltés", "No downloads yet")).font(bold(14.0)).color(p.fg));
@@ -4201,7 +4215,7 @@ impl App {
             }
             if op_running {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(16.0).color(p.fg));
+                    loading_spinner(ui, 16.0, p.fg);
                     ui.label(muted(p, trf!("Fut: {}… (a kimenet a Karbantartás fülön is látszik)", "Running: {}… (the output is also visible on the Maintenance tab)", self.cont_label)));
                 });
             }
@@ -4209,7 +4223,7 @@ impl App {
                 summary_box(ui, p, sm);
             }
             if probe.is_none() && running {
-                ui.add(egui::Spinner::new().size(20.0).color(p.fg));
+                loading_spinner(ui, 20.0, p.fg);
             }
         });
 
@@ -5399,6 +5413,18 @@ fn meter(ui: &mut Ui, p: &Pal, label: &str, frac: f32, right: &str) {
 }
 
 fn main() -> Result<(), eframe::Error> {
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    #[cfg(target_os = "windows")]
+    {
+        // DX12 on the integrated GPU avoids hybrid-GPU/OpenGL presentation flicker.
+        // WGPU_BACKEND / WGPU_POWER_PREF can still override this for diagnostics.
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            wgpu_options.supported_backends = eframe::wgpu::Backends::DX12;
+        }
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            wgpu_options.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 680.0])
@@ -5410,6 +5436,8 @@ fn main() -> Result<(), eframe::Error> {
             }),
         // The app stores its own dark/light choice; system theme events must not override it
         follow_system_theme: false,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         ..Default::default()
     };
     eframe::run_native(
