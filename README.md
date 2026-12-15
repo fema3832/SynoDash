@@ -62,8 +62,8 @@ The UI is built with Rust and [egui/eframe], works on Windows, Linux and macOS, 
 
 ## Features
 
-- **Download management** — add links and magnet URIs, list tasks, pause / resume / stop, and delete tasks with or without their files.
-- **Live progress** — per-task size, download/upload speed and status.
+- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, and delete tasks with or without their files.
+- **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times and estimated time left.
 - **NAS dashboard** — load, memory, network, disk and temperature history charts, volumes, disks, Docker containers and S.M.A.R.T. data.
 - **DSM maintenance** — DSM update check / download / install, package upgrades, container actions and custom SSH commands.
 - **2-step verification support** — a device token is stored after the first sign-in, so you do not need to enter a code every time.
@@ -156,6 +156,8 @@ cargo run --release
 2. With 2-step verification, enter the code on the first sign-in. SynoDash stores the returned device token and will not ask again.
 3. Use the **Downloads** tab to manage tasks:
 
+   - **Add** — paste links or magnet URIs, and/or choose `.torrent` files (or drag them onto the window), then click **Add**.
+   - **Details** — click a task row to expand its destination folder, username, URL, timestamps and estimated time left (plus the live speed chart while active).
    - ⏸ **Pause** / ▶ **Resume** — only enabled when valid for the current task state.
    - ⏹ **Stop** — removes the task from Download Station after confirmation. Downloaded files stay on the NAS unless you choose to delete them.
    - 📁 **Open folder** — opens the download folder in the system file manager.

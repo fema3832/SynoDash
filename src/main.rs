@@ -8,6 +8,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use chrono::TimeZone;
 
 // ───────────────────────── Language (Hungarian / English) ─────────────────────────
 
@@ -166,6 +168,16 @@ struct Task {
     dest: String,
     /// Task type in Download Station ("bt", "http", "ftp", …)
     kind: String,
+    /// Source URL or magnet URI
+    uri: String,
+    /// Owner of the task in Download Station
+    username: String,
+    /// Creation time (Unix seconds)
+    create_time: i64,
+    /// Completion time (Unix seconds; 0 if not finished)
+    completed_time: i64,
+    /// Total uploaded bytes
+    uploaded: u64,
 }
 
 enum ApiErr {
@@ -322,6 +334,33 @@ fn fmt_secs_long(secs: u64) -> String {
     }
 }
 
+fn parse_tasks(data: &Value) -> Vec<Task> {
+    let mut out = Vec::new();
+    if let Some(arr) = data["tasks"].as_array() {
+        for t in arr {
+            let det = &t["additional"]["detail"];
+            let tr = &t["additional"]["transfer"];
+            out.push(Task {
+                id: t["id"].as_str().unwrap_or("").to_string(),
+                title: t["title"].as_str().unwrap_or("").to_string(),
+                status: t["status"].as_str().unwrap_or("").to_string(),
+                kind: t["type"].as_str().unwrap_or("").to_lowercase(),
+                size: num(&t["size"]).unwrap_or(0),
+                downloaded: num(&tr["size_downloaded"]).unwrap_or(0),
+                speed_down: num(&tr["speed_download"]).unwrap_or(0),
+                speed_up: num(&tr["speed_upload"]).unwrap_or(0),
+                uploaded: num(&tr["size_uploaded"]).unwrap_or(0),
+                dest: det["destination"].as_str().unwrap_or("").to_string(),
+                uri: det["uri"].as_str().unwrap_or("").to_string(),
+                username: det["username"].as_str().unwrap_or("").to_string(),
+                create_time: num(&det["create_time"]).unwrap_or(0) as i64,
+                completed_time: num(&det["completed_time"]).unwrap_or(0) as i64,
+            });
+        }
+    }
+    out
+}
+
 struct Session {
     http: Client,
     creds: Creds,
@@ -337,11 +376,17 @@ fn build_http(insecure: bool) -> Result<Client, String> {
         .map_err(|e| e.to_string())
 }
 
-fn post_json(
-    http: &Client,
-    url: &str,
-    params: &[(&str, String)],
-) -> Result<Value, ApiErr> {
+fn parse_response_body(body: &str) -> Result<Value, ApiErr> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|e| ApiErr::Other(trf!("Érvénytelen válasz a NAS-tól: {}", "Invalid response from the NAS: {}", e)))?;
+    if v["success"].as_bool().unwrap_or(false) {
+        Ok(v["data"].clone())
+    } else {
+        Err(ApiErr::Code(v["error"]["code"].as_i64().unwrap_or(100)))
+    }
+}
+
+fn read_reply(http: &Client, url: &str, params: &[(&str, String)]) -> Result<Value, ApiErr> {
     let resp = http
         .post(url)
         .form(params)
@@ -350,13 +395,15 @@ fn post_json(
     let body = resp
         .text()
         .map_err(|e| ApiErr::Other(trf!("Hiba a válasz olvasásakor: {}", "Error reading the response: {}", e)))?;
-    let v: Value = serde_json::from_str(&body)
-        .map_err(|e| ApiErr::Other(trf!("Érvénytelen válasz a NAS-tól: {}", "Invalid response from the NAS: {}", e)))?;
-    if v["success"].as_bool().unwrap_or(false) {
-        Ok(v["data"].clone())
-    } else {
-        Err(ApiErr::Code(v["error"]["code"].as_i64().unwrap_or(100)))
-    }
+    parse_response_body(&body)
+}
+
+fn post_json(
+    http: &Client,
+    url: &str,
+    params: &[(&str, String)],
+) -> Result<Value, ApiErr> {
+    read_reply(http, url, params)
 }
 
 fn do_login(
@@ -448,27 +495,7 @@ impl Session {
                 ("additional", "detail,transfer".into()),
             ],
         )?;
-        let mut out = Vec::new();
-        if let Some(arr) = data["tasks"].as_array() {
-            for t in arr {
-                let tr = &t["additional"]["transfer"];
-                out.push(Task {
-                    id: t["id"].as_str().unwrap_or("").to_string(),
-                    title: t["title"].as_str().unwrap_or("").to_string(),
-                    status: t["status"].as_str().unwrap_or("").to_string(),
-                    kind: t["type"].as_str().unwrap_or("").to_lowercase(),
-                    size: t["size"].as_u64().unwrap_or(0),
-                    downloaded: tr["size_downloaded"].as_u64().unwrap_or(0),
-                    speed_down: tr["speed_download"].as_u64().unwrap_or(0),
-                    speed_up: tr["speed_upload"].as_u64().unwrap_or(0),
-                    dest: t["additional"]["detail"]["destination"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
-        }
-        Ok(out)
+        Ok(parse_tasks(&data))
     }
 
     fn create(&mut self, uris: &[String], dest: &str) -> Result<(), String> {
@@ -482,6 +509,59 @@ impl Session {
             p.push(("destination", dest.trim().to_string()));
         }
         self.call("DownloadStation/task.cgi", p).map(|_| ())
+    }
+
+    fn create_torrent_once(&self, filename: &str, bytes: &[u8], dest: &str) -> Result<Value, ApiErr> {
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("api", "SYNO.DownloadStation.Task")
+            .text("version", "1")
+            .text("method", "create")
+            .text("_sid", self.sid.clone())
+            .part(
+                "file",
+                reqwest::blocking::multipart::Part::bytes(bytes.to_vec()).file_name(filename.to_string()),
+            );
+        if !dest.trim().is_empty() {
+            form = form.text("destination", dest.trim().to_string());
+        }
+        let resp = self
+            .http
+            .post(format!("{}/webapi/DownloadStation/task.cgi", self.creds.base))
+            .multipart(form)
+            .send()
+            .map_err(|e| ApiErr::Other(trf!("Kapcsolódási hiba: {}", "Connection error: {}", e)))?;
+        let body = resp
+            .text()
+            .map_err(|e| ApiErr::Other(trf!("Hiba a válasz olvasásakor: {}", "Error reading the response: {}", e)))?;
+        parse_response_body(&body)
+    }
+
+    /// Upload a local .torrent file to Download Station
+    fn create_file(&mut self, path: &Path, dest: &str) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            trf!(
+                "A torrent fájl olvasása nem sikerült ({}): {}",
+                "Could not read the torrent file ({}): {}",
+                path.display(),
+                e
+            )
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("upload.torrent")
+            .to_string();
+        match self.create_torrent_once(&name, &bytes, dest) {
+            Err(ApiErr::Code(c)) if matches!(c, 105 | 106 | 119) => {
+                self.relogin().map_err(|e| describe(&e, true))?;
+                self.create_torrent_once(&name, &bytes, dest)
+                    .map(|_| ())
+                    .map_err(|e| describe(&e, false))
+            }
+            Err(e) => Err(describe(&e, false)),
+            Ok(_) => Ok(()),
+        }
     }
 
     fn action(&mut self, method: &str, ids: &[String]) -> Result<(), String> {
@@ -701,7 +781,7 @@ enum Cmd {
     Login(Creds),
     Logout,
     Refresh,
-    Add { uris: Vec<String>, dest: String },
+    Add { uris: Vec<String>, files: Vec<PathBuf>, dest: String },
     Pause(Vec<String>),
     Resume(Vec<String>),
     Delete { ids: Vec<String>, files: bool },
@@ -777,9 +857,25 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                 let is_refresh = matches!(other, Cmd::Refresh | Cmd::SysInfo);
                 let result: Result<Option<Event>, String> = match other {
                     Cmd::Refresh => s.list().map(|t| Some(Event::Tasks(t))),
-                    Cmd::Add { uris, dest } => s.create(&uris, &dest).map(|_| {
-                        Some(Event::Info(trf!("{} link elküldve a NAS-nak", "{} link(s) sent to the NAS", uris.len())))
-                    }),
+                    Cmd::Add { uris, files, dest } => (|| -> Result<Option<Event>, String> {
+                        if !uris.is_empty() {
+                            s.create(&uris, &dest)?;
+                        }
+                        for f in &files {
+                            s.create_file(f, &dest)?;
+                        }
+                        let msg = match (uris.is_empty(), files.is_empty()) {
+                            (false, true) => trf!("{} link elküldve a NAS-nak", "{} link(s) sent to the NAS", uris.len()),
+                            (true, false) => trf!("{} torrent fájl elküldve a NAS-nak", "{} torrent file(s) sent to the NAS", files.len()),
+                            _ => trf!(
+                                "{} link és {} torrent fájl elküldve a NAS-nak",
+                                "{} link(s) and {} torrent file(s) sent to the NAS",
+                                uris.len(),
+                                files.len()
+                            ),
+                        };
+                        Ok(Some(Event::Info(msg)))
+                    })(),
                     Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
                     Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
                     Cmd::Delete { ids, files } => s.delete_tasks(&ids, files).map(|m| Some(Event::Info(m))),
@@ -1265,6 +1361,26 @@ fn fmt_eta(secs: u64) -> String {
         trf!("{} p {} mp", "{} m {} s", secs / 60, secs % 60)
     } else {
         trf!("{} mp", "{} s", secs)
+    }
+}
+
+/// Formats a Unix timestamp (seconds) in local time, or "–" if missing
+fn fmt_ts(secs: i64) -> String {
+    if secs <= 0 {
+        return "–".into();
+    }
+    chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|d| d.format("%Y.%m.%d %H:%M").to_string())
+        .unwrap_or_else(|| "–".into())
+}
+
+fn task_eta(t: &Task) -> String {
+    if t.status == "downloading" && t.size > t.downloaded && t.speed_down > 0 {
+        fmt_eta((t.size - t.downloaded) / t.speed_down)
+    } else {
+        tr!("Nem áll rendelkezésre", "Not available").into()
     }
 }
 
@@ -1840,13 +1956,10 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
             .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, p.border));
     }
 
-    // Expand arrow (clicking the row shows the speed chart)
+    // Expand arrow (clicking the row shows task details and the speed chart)
     let cc = pos2(rect.left() + 12.0, rect.center().y);
     let chev = Stroke::new(1.6_f32, p.muted_fg);
-    // A finished task has nothing to show (no traffic), so it can't be expanded
-    let expandable = t.status != "finished";
-    if !expandable {
-    } else if expanded {
+    if expanded {
         ui.painter().add(Shape::line(vec![pos2(cc.x - 4.0, cc.y - 2.0), pos2(cc.x, cc.y + 2.5), pos2(cc.x + 4.0, cc.y - 2.0)], chev));
     } else {
         ui.painter().add(Shape::line(vec![pos2(cc.x - 2.0, cc.y - 4.0), pos2(cc.x + 2.5, cc.y), pos2(cc.x - 2.0, cc.y + 4.0)], chev));
@@ -1983,16 +2096,58 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool) -> Optio
         slot(3),
         id("folder"),
         Icon::Folder,
-        tr!("Mappa megnyitása a NAS-on", "Open folder on the NAS"),
+        &if t.dest.is_empty() {
+            tr!("Mappa megnyitása a NAS-on", "Open folder on the NAS").to_string()
+        } else {
+            trf!("Mappa megnyitása a NAS-on: {}", "Open folder on the NAS: {}", t.dest)
+        },
         !t.dest.is_empty(),
         false,
     ) {
         act = Some(RowAction::Folder);
     }
-    if act.is_none() && expandable && row_resp.clicked() {
+    if act.is_none() && row_resp.clicked() {
         act = Some(RowAction::Toggle);
     }
     act
+}
+
+fn task_detail_row(ui: &mut Ui, p: &Pal, label: &str, value: &str) {
+    let w = ui.available_width();
+    let label_w = (w * 0.24).clamp(120.0, 170.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_w, 18.0),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                ui.label(RichText::new(label).size(12.5).color(p.muted_fg));
+            },
+        );
+        let value_w = (w - label_w - 8.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(value_w, 18.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(value_w);
+            ui.add(egui::Label::new(RichText::new(value).size(13.0).color(p.fg)).wrap(true));
+        });
+    });
+}
+
+/// All task details Download Station reports (destination, URL, timestamps, …)
+fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) {
+    let dash = |s: &str| if s.trim().is_empty() { "–".to_string() } else { s.to_string() };
+    let kind = if t.kind.is_empty() { "–".to_string() } else { t.kind.to_uppercase() };
+    task_detail_row(ui, p, tr!("Fájlnév", "File name"), &dash(&t.title));
+    task_detail_row(ui, p, tr!("Célállomás", "Destination"), &dash(&t.dest));
+    task_detail_row(ui, p, tr!("Fájlméret", "File size"), &if t.size > 0 { fmt_bytes(t.size) } else { "–".into() });
+    task_detail_row(ui, p, tr!("Típus", "Type"), &kind);
+    task_detail_row(ui, p, tr!("Felhasználónév", "Username"), &dash(&t.username));
+    task_detail_row(ui, p, tr!("URL", "URL"), &dash(&t.uri));
+    task_detail_row(ui, p, tr!("Létrehozott idő", "Created"), &fmt_ts(t.create_time));
+    task_detail_row(ui, p, tr!("Teljesítés ideje", "Completed"), &fmt_ts(t.completed_time));
+    task_detail_row(ui, p, tr!("Letöltve", "Downloaded"), &fmt_bytes(t.downloaded));
+    if t.uploaded > 0 || matches!(t.status.as_str(), "seeding" | "finished") {
+        task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
+    }
+    task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
 }
 
 // ───────────────────────── Application ─────────────────────────
@@ -2151,6 +2306,8 @@ struct App {
     status_is_error: bool,
 
     links: String,
+    /// Local .torrent files waiting to be uploaded
+    torrents: Vec<PathBuf>,
     dest: String,
     tasks: Vec<Task>,
     /// Delete awaiting confirmation
@@ -2221,6 +2378,7 @@ impl App {
             status: tr!("Add meg a NAS adatait és jelentkezz be.", "Enter your NAS details and sign in.").into(),
             status_is_error: false,
             links: String::new(),
+            torrents: Vec::new(),
             dest: String::new(),
             tasks: Vec::new(),
             confirm_delete: None,
@@ -2593,6 +2751,45 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
+        if self.logged_in {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            if !dropped.is_empty() {
+                let mut added = 0;
+                let mut wrong = false;
+                for path in dropped {
+                    let is_torrent = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("torrent"))
+                        .unwrap_or(false);
+                    if is_torrent {
+                        if !self.torrents.contains(&path) {
+                            self.torrents.push(path);
+                            added += 1;
+                        }
+                    } else {
+                        wrong = true;
+                    }
+                }
+                if added > 0 {
+                    self.tab = Tab::Downloads;
+                    self.info(trf!(
+                        "{} torrent fájl kiválasztva. Nyomd meg a Hozzáadás gombot a feltöltéshez.",
+                        "{} torrent file(s) selected. Click Add to upload.",
+                        added
+                    ));
+                } else if wrong {
+                    self.error(tr!("Csak .torrent fájl tölthető fel.", "Only .torrent files can be uploaded."));
+                }
+            }
+        }
+
         if self.logged_in && self.last_refresh.elapsed() > Duration::from_secs(3) {
             let _ = self.tx.send(Cmd::Refresh);
             self.last_refresh = Instant::now();
@@ -2868,10 +3065,17 @@ impl App {
     fn downloads_ui(&mut self, ui: &mut Ui, p: &Pal) {
         // New download
         let mut add_clicked = false;
+        let mut pick_torrents = false;
         card(ui, p, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(RichText::new(tr!("Új letöltés", "New download")).font(bold(15.0)).color(p.fg));
-            ui.label(muted(p, tr!("Egy link vagy magnet soronként.", "One link or magnet per line.")));
+            ui.label(muted(
+                p,
+                tr!(
+                    "Egy link vagy magnet soronként, és/vagy válassz .torrent fájlt (húzd ide is).",
+                    "One link or magnet per line, and/or choose a .torrent file (or drag it here)."
+                ),
+            ));
             ui.add_space(2.0);
             ui.add(
                 TextEdit::multiline(&mut self.links)
@@ -2881,6 +3085,51 @@ impl App {
                     .margin(vec2(10.0, 8.0)),
             );
             ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if button(
+                    ui,
+                    p,
+                    tr!("Torrent fájl kiválasztása…", "Choose torrent file…"),
+                    Variant::Outline,
+                    true,
+                    false,
+                )
+                .on_hover_text(tr!(
+                    "Egy vagy több helyi .torrent fájl kiválasztása feltöltéshez",
+                    "Choose one or more local .torrent files to upload"
+                ))
+                .clicked()
+                {
+                    pick_torrents = true;
+                }
+                if !self.torrents.is_empty() {
+                    ui.label(muted(
+                        p,
+                        trf!("{} fájl kiválasztva", "{} file(s) selected", self.torrents.len()),
+                    ));
+                }
+            });
+            if !self.torrents.is_empty() {
+                let mut remove_idx: Option<usize> = None;
+                for (i, path) in self.torrents.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("• {}", name)).size(13.0).color(p.fg))
+                            .on_hover_text(path.display().to_string());
+                        if button(ui, p, tr!("Eltávolítás", "Remove"), Variant::Ghost, true, false).clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.torrents.remove(i);
+                }
+            }
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.dest)
@@ -2888,12 +3137,24 @@ impl App {
                         .desired_width(320.0)
                         .margin(vec2(10.0, 8.0)),
                 );
-                let has = !self.links.trim().is_empty();
-                if button(ui, p, tr!("Hozzáadás", "Add"), Variant::Primary, has, false).on_hover_text(tr!("A megadott linkek/magnetek elküldése a Download Station-nek", "Send the given links/magnets to Download Station")).clicked() {
+                let has = !self.links.trim().is_empty() || !self.torrents.is_empty();
+                if button(ui, p, tr!("Hozzáadás", "Add"), Variant::Primary, has, false).on_hover_text(tr!("A megadott linkek/magnetek és torrent fájlok elküldése a Download Station-nek", "Send the given links/magnets and torrent files to Download Station")).clicked() {
                     add_clicked = true;
                 }
             });
         });
+        if pick_torrents {
+            if let Some(paths) = rfd::FileDialog::new()
+                .add_filter(tr!("Torrent fájl", "Torrent file"), &["torrent"])
+                .pick_files()
+            {
+                for path in paths {
+                    if !self.torrents.contains(&path) {
+                        self.torrents.push(path);
+                    }
+                }
+            }
+        }
         ui.add_space(8.0);
 
         // Total transfer speed
@@ -2918,7 +3179,11 @@ impl App {
         let q = self.search.trim().to_lowercase();
         let shown: Vec<Task> = tasks
             .iter()
-            .filter(|t| q.is_empty() || t.title.to_lowercase().contains(&q))
+            .filter(|t| {
+                q.is_empty()
+                    || t.title.to_lowercase().contains(&q)
+                    || t.dest.to_lowercase().contains(&q)
+            })
             .cloned()
             .collect();
         let any_active = tasks.iter().any(|t| can_pause(&t.status));
@@ -2979,24 +3244,28 @@ impl App {
             } else {
                 let n = shown.len();
                 for (i, t) in shown.iter().enumerate() {
-                    let open = self.exp_tasks.contains(&t.id) && t.status != "finished";
+                    let open = self.exp_tasks.contains(&t.id);
                     if let Some(a) = task_row(ui, p, t, i + 1 == n && !open, open) {
                         row_act = Some((i, a));
                     }
                     if open {
                         Frame::none().fill(p.faint).inner_margin(Margin::symmetric(24.0, 12.0)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            let ch = Chart::new(
-                                tr!("Sebesség", "Speed"),
-                                vec![
-                                    cs(tr!("Letöltés", "Download"), format!("t:{}:down", t.id), p.ok),
-                                    cs(tr!("Feltöltés", "Upload"), format!("t:{}:up", t.id), pal_color(2)),
-                                ],
-                                f_rate,
-                            )
-                            .bare()
-                            .height(90.0);
-                            chart(ui, p, &self.metrics, self.range, &ch);
+                            task_detail(ui, p, t);
+                            if t.status != "finished" {
+                                ui.add_space(10.0);
+                                let ch = Chart::new(
+                                    tr!("Sebesség", "Speed"),
+                                    vec![
+                                        cs(tr!("Letöltés", "Download"), format!("t:{}:down", t.id), p.ok),
+                                        cs(tr!("Feltöltés", "Upload"), format!("t:{}:up", t.id), pal_color(2)),
+                                    ],
+                                    f_rate,
+                                )
+                                .bare()
+                                .height(90.0);
+                                chart(ui, p, &self.metrics, self.range, &ch);
+                            }
                         });
                         if i + 1 != n {
                             let r = ui.available_rect_before_wrap();
@@ -3015,8 +3284,9 @@ impl App {
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
-            if !uris.is_empty() {
-                let _ = self.tx.send(Cmd::Add { uris, dest: self.dest.clone() });
+            let files = std::mem::take(&mut self.torrents);
+            if !uris.is_empty() || !files.is_empty() {
+                let _ = self.tx.send(Cmd::Add { uris, files, dest: self.dest.clone() });
                 self.links.clear();
             }
         }
@@ -4463,6 +4733,80 @@ mod tests {
         assert!(sm.lines.iter().any(|l| l.contains("Biztonsági frissítés: igen")));
         let none = summarize(SshKind::DsmCheck, 0, "Result: {\"available\":false}\n").unwrap();
         assert!(none.title.contains("naprakész"));
+    }
+
+    #[test]
+    fn task_detail_parse() {
+        let v: Value = serde_json::from_str(r#"{
+            "tasks": [{
+                "id": "dbid_1",
+                "type": "bt",
+                "title": "movie.mkv",
+                "size": "123456",
+                "status": "downloading",
+                "additional": {
+                    "detail": {
+                        "destination": "MYNAS/FILMEK",
+                        "create_time": 1781000000,
+                        "completed_time": 0,
+                        "uri": "https://example.test/movie.torrent",
+                        "username": "demo"
+                    },
+                    "transfer": {
+                        "size_downloaded": "1000",
+                        "size_uploaded": 200,
+                        "speed_download": 100,
+                        "speed_upload": 50
+                    }
+                }
+            }]
+        }"#).unwrap();
+        let t = &parse_tasks(&v)[0];
+        assert_eq!(t.title, "movie.mkv");
+        assert_eq!(t.kind, "bt");
+        assert_eq!(t.size, 123456);
+        assert_eq!(t.downloaded, 1000);
+        assert_eq!(t.speed_down, 100);
+        assert_eq!(t.speed_up, 50);
+        assert_eq!(t.uploaded, 200);
+        assert_eq!(t.dest, "MYNAS/FILMEK");
+        assert_eq!(t.uri, "https://example.test/movie.torrent");
+        assert_eq!(t.username, "demo");
+        assert_eq!(t.create_time, 1781000000);
+        assert_eq!(t.completed_time, 0);
+        assert_eq!(fmt_ts(0), "–");
+        assert!(!fmt_ts(1781000000).contains('–'));
+        assert_ne!(task_eta(t), tr!("Nem áll rendelkezésre", "Not available"));
+    }
+
+    #[test]
+    fn task_detail_ui_does_not_panic() {
+        let ctx = egui::Context::default();
+        let p = Pal::new(false);
+        let t = Task {
+            id: "dbid_1".into(),
+            title: "movie.mkv".into(),
+            status: "finished".into(),
+            size: 123456,
+            downloaded: 123456,
+            speed_down: 0,
+            speed_up: 0,
+            dest: "MYNAS/FILMEK".into(),
+            kind: "bt".into(),
+            uri: "https://example.test/movie.torrent".into(),
+            username: "demo".into(),
+            create_time: 1781000000,
+            completed_time: 1781000600,
+            uploaded: 500,
+        };
+        let mut f = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                task_detail(ui, &p, &t);
+            });
+        };
+        for _ in 0..2 {
+            let _ = frame(&ctx, vec2(1000.0, 680.0), None, &mut f);
+        }
     }
 
     #[test]
