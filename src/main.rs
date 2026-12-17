@@ -2967,6 +2967,11 @@ struct FolderPicker {
     entries: Vec<FolderEntry>,
     loading: bool,
     error: Option<String>,
+    /// Warning shown when the typed/last folder was unavailable and we fell back
+    notice: Option<String>,
+    /// If the current request fails, try this next (None = root shares)
+    fallback_request: Option<Option<String>>,
+    retry_notice: Option<String>,
 }
 
 fn folder_parent(path: &str) -> String {
@@ -3140,6 +3145,8 @@ struct App {
     confirm_delete: Option<DeleteReq>,
     /// Graphical destination folder picker modal
     folder_picker: Option<FolderPicker>,
+    /// Last folder opened/chosen in the folder picker (File Station path, e.g. "/homes/user/Downloads")
+    last_browse_path: String,
     tab: Tab,
     tasks_loaded: bool,
     sys: Option<SysInfo>,
@@ -3225,6 +3232,7 @@ impl App {
             selected: HashSet::new(),
             confirm_delete: None,
             folder_picker: None,
+            last_browse_path: String::new(),
             tab: Tab::Downloads,
             tasks_loaded: false,
             sys: None,
@@ -3329,6 +3337,7 @@ impl App {
                     self.selected.clear();
                     self.confirm_delete = None;
                     self.folder_picker = None;
+                    self.last_browse_path.clear();
                     self.tasks_loaded = false;
                     self.metrics = Metrics::default();
                     self.cum.clear();
@@ -3493,19 +3502,39 @@ impl App {
                     save_config(&self.cfg);
                 }
                 Event::Folders(r) => {
+                    let mut retry: Option<Option<String>> = None;
+                    let mut loaded_path: Option<String> = None;
                     if let Some(fp) = self.folder_picker.as_mut() {
                         match r {
                             Ok((path, entries)) => {
-                                fp.path = path;
+                                fp.path = path.clone();
                                 fp.entries = entries;
                                 fp.loading = false;
                                 fp.error = None;
+                                fp.fallback_request = None;
+                                fp.retry_notice = None;
+                                loaded_path = Some(path);
                             }
                             Err(e) => {
-                                fp.loading = false;
-                                fp.error = Some(e);
+                                if let Some(next) = fp.fallback_request.take() {
+                                    fp.notice = fp.retry_notice.take();
+                                    fp.loading = true;
+                                    fp.error = None;
+                                    retry = Some(next);
+                                } else {
+                                    fp.loading = false;
+                                    fp.error = Some(e);
+                                }
                             }
                         }
+                    }
+                    if let Some(p) = loaded_path {
+                        if !p.is_empty() {
+                            self.last_browse_path = p;
+                        }
+                    }
+                    if let Some(next) = retry {
+                        let _ = self.tx.send(Cmd::ListFolders(next));
                     }
                 }
                 Event::Error(s) => {
@@ -4336,11 +4365,49 @@ impl App {
             });
         });
         if browse_dest {
+            let typed = self
+                .dest
+                .trim()
+                .trim_matches(['/', '\\'])
+                .replace('\\', "/");
+            let last = self.last_browse_path.clone();
+            let (request, fallback, retry_notice) = if !typed.is_empty() {
+                let typed_path = format!("/{}", typed);
+                let msg = if last.is_empty() {
+                    trf!(
+                        "A megadott célmappa nem található vagy nem érhető el: {}. A megosztott mappák listája jelenik meg.",
+                        "The typed destination folder was not found or is not accessible: {}. Showing shared folders.",
+                        typed_path
+                    )
+                } else {
+                    trf!(
+                        "A megadott célmappa nem található vagy nem érhető el: {}. A legutóbbi mappából indulunk.",
+                        "The typed destination folder was not found or is not accessible: {}. Starting from the last folder.",
+                        typed_path
+                    )
+                };
+                (
+                    Some(typed_path),
+                    Some(if last.is_empty() { None } else { Some(last) }),
+                    Some(msg),
+                )
+            } else if !last.is_empty() {
+                let msg = trf!(
+                    "A legutóbbi mappa már nem érhető el: {}. A megosztott mappák listája jelenik meg.",
+                    "The last folder is no longer available: {}. Showing shared folders.",
+                    last
+                );
+                (Some(last), Some(None), Some(msg))
+            } else {
+                (None, None, None)
+            };
             self.folder_picker = Some(FolderPicker {
                 loading: true,
+                fallback_request: fallback,
+                retry_notice,
                 ..Default::default()
             });
-            let _ = self.tx.send(Cmd::ListFolders(None));
+            let _ = self.tx.send(Cmd::ListFolders(request));
         }
         if pick_torrents {
             if let Some(paths) = rfd::FileDialog::new()
@@ -5032,6 +5099,10 @@ impl App {
                 ),
             ));
             ui.add_space(6.0);
+            if let Some(n) = &fp.notice {
+                ui.add(egui::Label::new(RichText::new(n).size(12.5).color(p.destructive)).wrap(true));
+                ui.add_space(4.0);
+            }
             let shown = if fp.path.is_empty() { "/" } else { fp.path.as_str() };
             Frame::none()
                 .fill(p.faint)
@@ -5108,10 +5179,14 @@ impl App {
             if let Some(pick) = self.folder_picker.as_mut() {
                 pick.loading = true;
                 pick.error = None;
+                pick.notice = None;
+                pick.fallback_request = None;
+                pick.retry_notice = None;
             }
             let _ = self.tx.send(Cmd::ListFolders(next));
         } else if choose {
             if !fp.path.is_empty() {
+                self.last_browse_path = fp.path.clone();
                 self.dest = fp.path.trim_start_matches('/').trim_end_matches('/').to_string();
                 self.folder_picker = None;
                 let dest = self.dest.clone();
