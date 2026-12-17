@@ -157,7 +157,7 @@ cargo run --release
 2. With 2-step verification, enter the code on the first sign-in. SynoDash stores the returned device token and will not ask again.
 3. Use the **Downloads** tab to manage tasks:
 
-   - **Add** — paste links or magnet URIs and click **Add links**, or choose `.torrent` files (or drag them onto the window) and click **Upload torrents**.
+   - **Add** — paste links or magnet URIs and click **Add links**, or choose `.torrent` files (or drag them onto the window) and click **Upload torrents**. The destination folder can be typed or chosen with the graphical **Browse…** folder picker (NAS shared folders and subfolders).
    - **Details** — click a task row to expand its destination folder, username, URL, timestamps, estimated time left, contained files and tracker statuses (plus the live speed chart while active).
    - **Multi-select** — tick the checkbox on several tasks (or use the quick **Finished** / **Unfinished** / **All** selectors) to pause, resume/seed or delete them together.
    - ⏸ **Pause** / ▶ **Resume** — only enabled when valid for the current task state.

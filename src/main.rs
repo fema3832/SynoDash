@@ -309,6 +309,12 @@ struct Creds {
 }
 
 #[derive(Clone, Debug)]
+struct FolderEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(Clone, Debug)]
 struct TaskFile {
     filename: String,
     size: u64,
@@ -924,6 +930,62 @@ impl Session {
         Err(tr!("A törlés túl sokáig tart, a NAS a háttérben folytatja.", "Deletion is taking too long; the NAS will continue in the background.").into())
     }
 
+    /// Shared folders on the NAS (for the graphical destination folder picker)
+    fn list_shares(&mut self) -> Result<Vec<FolderEntry>, String> {
+        let data = self.call_with(
+            "entry.cgi",
+            vec![
+                ("api", "SYNO.FileStation.List".into()),
+                ("version", "2".into()),
+                ("method", "list_share".into()),
+            ],
+            describe_fs,
+            &[106, 119],
+        )?;
+        let mut out = Vec::new();
+        if let Some(arr) = data["shares"].as_array() {
+            for s in arr {
+                let name = s["name"].as_str().unwrap_or("").to_string();
+                let path = s["path"].as_str().unwrap_or("").to_string();
+                if !name.is_empty() && !path.is_empty() {
+                    out.push(FolderEntry { name, path });
+                }
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase());
+        Ok(out)
+    }
+
+    /// Subfolders of a shared folder
+    fn list_folders(&mut self, path: &str) -> Result<Vec<FolderEntry>, String> {
+        let folder_path = serde_json::to_string(path).map_err(|e| e.to_string())?;
+        let data = self.call_with(
+            "entry.cgi",
+            vec![
+                ("api", "SYNO.FileStation.List".into()),
+                ("version", "2".into()),
+                ("method", "list".into()),
+                ("folder_path", folder_path),
+            ],
+            describe_fs,
+            &[106, 119],
+        )?;
+        let mut out = Vec::new();
+        if let Some(arr) = data["files"].as_array() {
+            for f in arr {
+                if f["isdir"].as_bool().unwrap_or(false) {
+                    let name = f["name"].as_str().unwrap_or("").to_string();
+                    let path = f["path"].as_str().unwrap_or("").to_string();
+                    if !name.is_empty() && !path.is_empty() {
+                        out.push(FolderEntry { name, path });
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase());
+        Ok(out)
+    }
+
     fn delete_tasks(&mut self, ids: &[String], files: bool, file_ids: &[String]) -> Result<String, String> {
         // The file list must be fetched before the task is deleted.
         // Tasks that have not downloaded anything yet are deleted without touching files.
@@ -1055,6 +1117,8 @@ enum Cmd {
     Resume(Vec<String>),
     /// `file_ids` is the subset of `ids` that actually has downloaded files to delete
     Delete { ids: Vec<String>, files: bool, file_ids: Vec<String> },
+    /// None lists shared folders; Some(path) lists subfolders of that path
+    ListFolders(Option<String>),
     SysInfo,
     Ssh(SshJob),
 }
@@ -1084,6 +1148,7 @@ enum Event {
     SshDone(Result<i32, String>),
     SshFingerprint(String),
     Probe(Result<Probe, String>),
+    Folders(Result<(String, Vec<FolderEntry>), String>),
 }
 
 fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
@@ -1124,7 +1189,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     ctx.request_repaint();
                     continue;
                 };
-                let is_refresh = matches!(other, Cmd::Refresh | Cmd::SysInfo);
+                let is_refresh = matches!(other, Cmd::Refresh | Cmd::SysInfo | Cmd::ListFolders(_));
                 let result: Result<Option<Event>, String> = match other {
                     Cmd::Refresh => s.list().map(|t| Some(Event::Tasks(t))),
                     Cmd::Add { uris, files, dest } => (|| -> Result<Option<Event>, String> {
@@ -1149,6 +1214,13 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
                     Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
                     Cmd::Delete { ids, files, file_ids } => s.delete_tasks(&ids, files, &file_ids).map(|m| Some(Event::Info(m))),
+                    Cmd::ListFolders(path) => {
+                        let res = match path {
+                            None => s.list_shares().map(|e| (String::new(), e)),
+                            Some(p) => s.list_folders(&p).map(|e| (p, e)),
+                        };
+                        Ok(Some(Event::Folders(res)))
+                    }
                     Cmd::SysInfo => Ok(Some(Event::Sys(s.sysinfo()))),
                     _ => Ok(None),
                 };
@@ -2238,6 +2310,48 @@ fn loading_spinner(ui: &mut Ui, size: f32, color: Color32) {
     }
 }
 
+/// Left-aligned full-width folder row for the destination folder picker
+fn folder_row(ui: &mut Ui, p: &Pal, name: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(2.0, 1.0)), Rounding::same(6.0), p.accent);
+    }
+    let c = pos2(rect.left() + 16.0, rect.center().y);
+    let s = Stroke::new(1.5_f32, p.fg);
+    let body = Rect::from_min_max(pos2(c.x - 7.0, c.y - 3.0), pos2(c.x + 7.0, c.y + 5.0));
+    ui.painter().rect_stroke(body, Rounding::same(2.0), s);
+    ui.painter().add(Shape::line(
+        vec![
+            pos2(c.x - 7.0, c.y - 3.0),
+            pos2(c.x - 7.0, c.y - 5.0),
+            pos2(c.x - 3.0, c.y - 5.0),
+            pos2(c.x - 1.0, c.y - 3.0),
+        ],
+        s,
+    ));
+    let g = ellipsized(
+        ui,
+        name,
+        FontId::new(13.5, FontFamily::Proportional),
+        p.fg,
+        (w - 40.0).max(80.0),
+    );
+    ui.painter()
+        .galley(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, p.fg);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    let _ = resp.on_hover_text(name);
+    clicked
+}
+
 /// Non-interactive label with the same 34 px row geometry as `button`, so their texts align
 fn flat_label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
@@ -2847,6 +2961,22 @@ enum Tab {
     Maintenance,
 }
 
+#[derive(Clone, Default)]
+struct FolderPicker {
+    path: String,
+    entries: Vec<FolderEntry>,
+    loading: bool,
+    error: Option<String>,
+}
+
+fn folder_parent(path: &str) -> String {
+    let p = path.trim_end_matches('/');
+    match p.rfind('/') {
+        Some(0) | None => String::new(),
+        Some(i) => p[..i].to_string(),
+    }
+}
+
 #[derive(Clone)]
 struct DeleteReq {
     ids: Vec<String>,
@@ -3008,6 +3138,8 @@ struct App {
     selected: HashSet<String>,
     /// Delete awaiting confirmation
     confirm_delete: Option<DeleteReq>,
+    /// Graphical destination folder picker modal
+    folder_picker: Option<FolderPicker>,
     tab: Tab,
     tasks_loaded: bool,
     sys: Option<SysInfo>,
@@ -3092,6 +3224,7 @@ impl App {
             tasks: Vec::new(),
             selected: HashSet::new(),
             confirm_delete: None,
+            folder_picker: None,
             tab: Tab::Downloads,
             tasks_loaded: false,
             sys: None,
@@ -3195,6 +3328,7 @@ impl App {
                     self.tasks.clear();
                     self.selected.clear();
                     self.confirm_delete = None;
+                    self.folder_picker = None;
                     self.tasks_loaded = false;
                     self.metrics = Metrics::default();
                     self.cum.clear();
@@ -3357,6 +3491,22 @@ impl App {
                 Event::SshFingerprint(fp) => {
                     self.cfg.ssh_fp = fp;
                     save_config(&self.cfg);
+                }
+                Event::Folders(r) => {
+                    if let Some(fp) = self.folder_picker.as_mut() {
+                        match r {
+                            Ok((path, entries)) => {
+                                fp.path = path;
+                                fp.entries = entries;
+                                fp.loading = false;
+                                fp.error = None;
+                            }
+                            Err(e) => {
+                                fp.loading = false;
+                                fp.error = Some(e);
+                            }
+                        }
+                    }
                 }
                 Event::Error(s) => {
                     self.connecting = false;
@@ -3724,6 +3874,7 @@ impl eframe::App for App {
         self.delete_dialog(ctx, &p);
         self.upgrade_dialog(ctx, &p);
         self.cont_dialog(ctx, &p);
+        self.folder_picker_dialog(ctx, &p);
     }
 }
 
@@ -4014,6 +4165,7 @@ impl App {
         let mut add_links = false;
         let mut upload_torrents = false;
         let mut pick_torrents = false;
+        let mut browse_dest = false;
         let has_torrents = !self.torrents.is_empty();
         let up_label = if has_torrents {
             trf!("Torrentek feltöltése ({})", "Upload torrents ({})", self.torrents.len())
@@ -4159,16 +4311,37 @@ impl App {
                     .font(bold(13.0))
                     .color(p.fg),
             );
-            ui.add(
-                TextEdit::singleline(&mut self.dest)
-                    .hint_text(tr!(
-                        "pl. letoltesek/film – üresen a Download Station alapértelmezett mappája",
-                        "e.g. downloads/movies – leave empty for Download Station's default folder"
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let btn_w = 112.0;
+                let w = (ui.available_width() - btn_w - gap).max(120.0);
+                ui.add(
+                    TextEdit::singleline(&mut self.dest)
+                        .hint_text(tr!(
+                            "pl. letoltesek/film – üresen a Download Station alapértelmezett mappája",
+                            "e.g. downloads/movies – leave empty for Download Station's default folder"
+                        ))
+                        .desired_width(w)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                if button(ui, p, tr!("Tallózás…", "Browse…"), Variant::Outline, true, false)
+                    .on_hover_text(tr!(
+                        "Célmappa grafikus kiválasztása a NAS mappái közül",
+                        "Choose the destination folder graphically from the NAS folders"
                     ))
-                    .desired_width(f32::INFINITY)
-                    .margin(vec2(10.0, 8.0)),
-            );
+                    .clicked()
+                {
+                    browse_dest = true;
+                }
+            });
         });
+        if browse_dest {
+            self.folder_picker = Some(FolderPicker {
+                loading: true,
+                ..Default::default()
+            });
+            let _ = self.tx.send(Cmd::ListFolders(None));
+        }
         if pick_torrents {
             if let Some(paths) = rfd::FileDialog::new()
                 .add_filter(tr!("Torrent fájl", "Torrent file"), &["torrent"])
@@ -4839,6 +5012,116 @@ impl App {
         }
     }
 
+    fn folder_picker_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some(fp) = self.folder_picker.clone() else {
+            return;
+        };
+        let (mut choose, mut cancel) = (false, false);
+        let mut nav: Option<Option<String>> = None;
+        let esc = modal_w(ctx, p, self.dark, "folder_picker", 480.0, |ui| {
+            ui.label(
+                RichText::new(tr!("Célmappa kiválasztása", "Choose destination folder"))
+                    .font(bold(16.0))
+                    .color(p.fg),
+            );
+            ui.label(muted(
+                p,
+                tr!(
+                    "Kattints egy mappára a megnyitásához, majd válaszd ki az aktuális mappát.",
+                    "Click a folder to open it, then select the current folder."
+                ),
+            ));
+            ui.add_space(6.0);
+            let shown = if fp.path.is_empty() { "/" } else { fp.path.as_str() };
+            Frame::none()
+                .fill(p.faint)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(trf!("Hely: {}", "Location: {}", shown))
+                            .size(13.0)
+                            .color(p.fg),
+                    );
+                });
+            ui.add_space(4.0);
+            let parent = if fp.path.is_empty() {
+                None
+            } else {
+                Some(folder_parent(&fp.path))
+            };
+            ui.horizontal(|ui| {
+                if button(ui, p, tr!("↑ Egy szinttel fel", "↑ Up one level"), Variant::Outline, parent.is_some() && !fp.loading, false).clicked() {
+                    if let Some(par) = parent {
+                        nav = Some(if par.is_empty() { None } else { Some(par) });
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            Frame::none()
+                .fill(p.faint)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if fp.loading {
+                        ui.horizontal(|ui| {
+                            loading_spinner(ui, 18.0, p.fg);
+                            ui.label(muted(p, tr!("Mappák betöltése…", "Loading folders…")));
+                        });
+                    } else if let Some(e) = &fp.error {
+                        ui.add(egui::Label::new(RichText::new(e).size(13.0).color(p.destructive)).wrap(true));
+                    } else if fp.entries.is_empty() {
+                        ui.label(muted(p, tr!("Nincs almappa ebben a mappában.", "No subfolders in this folder.")));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_source("folder_picker_list")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for f in &fp.entries {
+                                    if folder_row(ui, p, &f.name) {
+                                        nav = Some(Some(f.path.clone()));
+                                    }
+                                }
+                            });
+                    }
+                });
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                let can_choose = !fp.path.is_empty() && !fp.loading;
+                if button(ui, p, tr!("Mappa kiválasztása", "Use this folder"), Variant::Primary, can_choose, false)
+                    .on_hover_text(tr!("Az aktuális mappa legyen a letöltés célmappája", "Use the current folder as the download destination"))
+                    .clicked()
+                {
+                    choose = true;
+                }
+                if button(ui, p, tr!("Mégse", "Cancel"), Variant::Outline, true, false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(next) = nav {
+            if let Some(pick) = self.folder_picker.as_mut() {
+                pick.loading = true;
+                pick.error = None;
+            }
+            let _ = self.tx.send(Cmd::ListFolders(next));
+        } else if choose {
+            if !fp.path.is_empty() {
+                self.dest = fp.path.trim_start_matches('/').trim_end_matches('/').to_string();
+                self.folder_picker = None;
+                let dest = self.dest.clone();
+                self.info(trf!("Célmappa kiválasztva: {}", "Destination folder selected: {}", dest));
+            }
+        } else if cancel || esc {
+            self.folder_picker = None;
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
         let Some(mut req) = self.confirm_delete.clone() else { return };
         let can_delete_files = !req.file_ids.is_empty();
@@ -4972,6 +5255,10 @@ impl App {
 
 /// Common modal window: dimmed backdrop + centered card. True if Escape was pressed.
 fn modal(ctx: &egui::Context, p: &Pal, dark: bool, key: &str, add: impl FnOnce(&mut Ui)) -> bool {
+    modal_w(ctx, p, dark, key, 380.0, add)
+}
+
+fn modal_w(ctx: &egui::Context, p: &Pal, dark: bool, key: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new((key, "scrim")))
         .order(egui::Order::Middle)
@@ -4998,7 +5285,7 @@ fn modal(ctx: &egui::Context, p: &Pal, dark: bool, key: &str, add: impl FnOnce(&
                     color: Color32::from_black_alpha(70),
                 })
                 .show(ui, |ui| {
-                    ui.set_width(380.0);
+                    ui.set_width(width);
                     add(ui);
                 });
         });
