@@ -60,6 +60,8 @@ struct Config {
     ssh_port: String,
     /// Fingerprint of the NAS's SSH key (saved on first connection, verified afterwards)
     ssh_fp: String,
+    /// Last destination folder entered/selected for new downloads
+    dest: String,
 }
 
 fn config_dir() -> std::path::PathBuf {
@@ -92,6 +94,10 @@ fn config_dir() -> std::path::PathBuf {
 
 fn config_path() -> std::path::PathBuf {
     config_dir().join("config.json")
+}
+
+fn history_path() -> std::path::PathBuf {
+    config_dir().join("history.json")
 }
 
 fn load_config() -> Config {
@@ -847,6 +853,56 @@ impl Session {
         }
         self.call("DownloadStation/task.cgi", p).map(|_| ())
     }
+
+    /// Change the destination folder of one or more existing tasks
+    fn set_destination(&mut self, ids: &[String], dest: &str) -> Result<(), String> {
+        let dest = dest.trim().trim_matches('/');
+        if dest.is_empty() {
+            return Err(tr!("Adj meg célmappát.", "Enter a destination folder.").into());
+        }
+        let mut last_err: Option<ApiErr> = None;
+        for ver in ["3", "2", "1"] {
+            let params = vec![
+                ("api", "SYNO.DownloadStation.Task".into()),
+                ("version", ver.into()),
+                ("method", "edit".into()),
+                ("id", ids.join(",")),
+                ("destination", dest.to_string()),
+            ];
+            let mut attempt = || -> Result<Value, ApiErr> {
+                match self.call_once("DownloadStation/task.cgi", params.clone()) {
+                    Err(ApiErr::Code(c)) if matches!(c, 105 | 106 | 119) => {
+                        self.relogin()?;
+                        self.call_once("DownloadStation/task.cgi", params.clone())
+                    }
+                    other => other,
+                }
+            };
+            match attempt() {
+                Ok(data) => {
+                    if let Some(arr) = data.as_array() {
+                        for item in arr {
+                            if let Some(code) = item["error"].as_i64() {
+                                if code != 0 {
+                                    return Err(describe(&ApiErr::Code(code), false));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(ApiErr::Code(c)) if matches!(c, 101 | 103 | 104) => {
+                    last_err = Some(ApiErr::Code(c));
+                }
+                Err(ApiErr::Code(105 | 106 | 119)) => {
+                    self.relogin().map_err(|e| describe(&e, true))?;
+                    last_err = Some(ApiErr::Code(119));
+                }
+                Err(e) => return Err(describe(&e, false)),
+            }
+        }
+        Err(describe(&last_err.unwrap_or(ApiErr::Other("".into())), false))
+    }
 }
 
 impl Session {
@@ -1117,6 +1173,8 @@ enum Cmd {
     Resume(Vec<String>),
     /// `file_ids` is the subset of `ids` that actually has downloaded files to delete
     Delete { ids: Vec<String>, files: bool, file_ids: Vec<String> },
+    /// Change destination folder of existing tasks
+    EditDest { ids: Vec<String>, dest: String },
     /// None lists shared folders; Some(path) lists subfolders of that path
     ListFolders(Option<String>),
     SysInfo,
@@ -1214,6 +1272,14 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
                     Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
                     Cmd::Delete { ids, files, file_ids } => s.delete_tasks(&ids, files, &file_ids).map(|m| Some(Event::Info(m))),
+                    Cmd::EditDest { ids, dest } => s.set_destination(&ids, &dest).map(|_| {
+                        let msg = if ids.len() > 1 {
+                            trf!("Célmappa módosítva ({} feladat).", "Destination changed ({} tasks).", ids.len())
+                        } else {
+                            tr!("Célmappa módosítva.", "Destination changed.").to_string()
+                        };
+                        Some(Event::Info(msg))
+                    }),
                     Cmd::ListFolders(path) => {
                         let res = match path {
                             None => s.list_shares().map(|e| (String::new(), e)),
@@ -2961,17 +3027,32 @@ enum Tab {
     Maintenance,
 }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+enum PickerTarget {
+    #[default]
+    AddForm,
+    EditDest,
+}
+
 #[derive(Clone, Default)]
 struct FolderPicker {
     path: String,
     entries: Vec<FolderEntry>,
     loading: bool,
     error: Option<String>,
+    target: PickerTarget,
     /// Warning shown when the typed/last folder was unavailable and we fell back
     notice: Option<String>,
     /// If the current request fails, try this next (None = root shares)
     fallback_request: Option<Option<String>>,
     retry_notice: Option<String>,
+}
+
+#[derive(Clone)]
+struct EditDestReq {
+    ids: Vec<String>,
+    title: String,
+    value: String,
 }
 
 fn folder_parent(path: &str) -> String {
@@ -3145,6 +3226,8 @@ struct App {
     confirm_delete: Option<DeleteReq>,
     /// Graphical destination folder picker modal
     folder_picker: Option<FolderPicker>,
+    /// Edit destination modal for existing task(s)
+    edit_dest: Option<EditDestReq>,
     /// Last folder opened/chosen in the folder picker (File Station path, e.g. "/homes/user/Downloads")
     last_browse_path: String,
     tab: Tab,
@@ -3167,6 +3250,7 @@ struct App {
     hidden: bool,
     /// Real quit requested from the tray menu
     quitting: bool,
+    last_metrics_save: Instant,
 }
 
 impl App {
@@ -3185,13 +3269,16 @@ impl App {
 
         let cfg = load_config();
         let cfg_remember = cfg.remember;
+        let cfg_dest = cfg.dest.clone();
         set_lang_en(cfg.lang == "en");
         setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &Pal::new(cfg.dark), cfg.dark);
         let tray = tray::Tray::new(&cc.egui_ctx);
 
+        let mut metrics = Metrics::default();
+        metrics.load_history();
         let mut app = App {
-            metrics: Metrics::default(),
+            metrics,
             range: 900.0,
             exp_tasks: HashSet::new(),
             expanded: HashSet::new(),
@@ -3227,11 +3314,12 @@ impl App {
             status_is_error: false,
             links: String::new(),
             torrents: Vec::new(),
-            dest: String::new(),
+            dest: cfg_dest,
             tasks: Vec::new(),
             selected: HashSet::new(),
             confirm_delete: None,
             folder_picker: None,
+            edit_dest: None,
             last_browse_path: String::new(),
             tab: Tab::Downloads,
             tasks_loaded: false,
@@ -3249,6 +3337,7 @@ impl App {
             tray,
             hidden: false,
             quitting: false,
+            last_metrics_save: Instant::now(),
         };
         // Automatic sign-in if the password is saved
         if app.remember && !app.host.trim().is_empty() && !app.user.trim().is_empty() {
@@ -3316,6 +3405,7 @@ impl App {
                     self.cfg.smb_host = self.smb_host.clone();
                     self.cfg.dark = self.dark;
                     self.cfg.remember = self.remember;
+                    self.cfg.dest = self.dest.trim().to_string();
                     let key = self.secret_key();
                     if self.remember {
                         secret::save(&key, &self.pass);
@@ -3337,8 +3427,10 @@ impl App {
                     self.selected.clear();
                     self.confirm_delete = None;
                     self.folder_picker = None;
+                    self.edit_dest = None;
                     self.last_browse_path.clear();
                     self.tasks_loaded = false;
+                    self.metrics.save_history();
                     self.metrics = Metrics::default();
                     self.cum.clear();
                     self.expanded.clear();
@@ -3663,6 +3755,60 @@ impl App {
         save_config(&self.cfg);
     }
 
+    fn persist_dest(&mut self) {
+        let dest = self.dest.trim().to_string();
+        if self.cfg.dest != dest {
+            self.cfg.dest = dest;
+            save_config(&self.cfg);
+        }
+    }
+
+    fn open_folder_picker(&mut self, typed_dest: &str, target: PickerTarget) {
+        let typed = typed_dest
+            .trim()
+            .trim_matches(['/', '\\'])
+            .replace('\\', "/");
+        let last = self.last_browse_path.clone();
+        let (request, fallback, retry_notice) = if !typed.is_empty() {
+            let typed_path = format!("/{}", typed);
+            let msg = if last.is_empty() {
+                trf!(
+                    "A megadott célmappa nem található vagy nem érhető el: {}. A megosztott mappák listája jelenik meg.",
+                    "The typed destination folder was not found or is not accessible: {}. Showing shared folders.",
+                    typed_path
+                )
+            } else {
+                trf!(
+                    "A megadott célmappa nem található vagy nem érhető el: {}. A legutóbbi mappából indulunk.",
+                    "The typed destination folder was not found or is not accessible: {}. Starting from the last folder.",
+                    typed_path
+                )
+            };
+            (
+                Some(typed_path),
+                Some(if last.is_empty() { None } else { Some(last) }),
+                Some(msg),
+            )
+        } else if !last.is_empty() {
+            let msg = trf!(
+                "A legutóbbi mappa már nem érhető el: {}. A megosztott mappák listája jelenik meg.",
+                "The last folder is no longer available: {}. Showing shared folders.",
+                last
+            );
+            (Some(last), Some(None), Some(msg))
+        } else {
+            (None, None, None)
+        };
+        self.folder_picker = Some(FolderPicker {
+            loading: true,
+            target,
+            fallback_request: fallback,
+            retry_notice,
+            ..Default::default()
+        });
+        let _ = self.tx.send(Cmd::ListFolders(request));
+    }
+
     fn tray_status_text(&self) -> String {
         if !self.logged_in {
             return tr!("SynoDash – nincs bejelentkezve", "SynoDash – not signed in").into();
@@ -3715,7 +3861,10 @@ impl eframe::App for App {
 
         // Closing the window with the tray icon present hides it to the tray instead of exiting.
         // The tray menu's Quit item sets `quitting` and lets the close go through.
-        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if close_req && self.tray.is_some() && !self.quitting {
+            self.metrics.save_history();
+            self.persist_dest();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
@@ -3723,6 +3872,9 @@ impl eframe::App for App {
                 "SynoDash a tálcán fut tovább. Kilépés: jobb klikk a tálca ikonon → Kilépés.",
                 "SynoDash keeps running in the tray. To exit: right-click the tray icon → Quit."
             ));
+        } else if close_req && self.tray.is_none() {
+            self.metrics.save_history();
+            self.persist_dest();
         }
 
         if self.logged_in {
@@ -3815,6 +3967,8 @@ impl eframe::App for App {
                 }
             }
             tray::Action::Quit => {
+                self.metrics.save_history();
+                self.persist_dest();
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -3847,6 +4001,12 @@ impl eframe::App for App {
         }
         if !self.hidden && focused && (self.connecting || self.probe_running || self.ssh_running) {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Periodically persist the chart history (also while hidden to the tray)
+        if self.last_metrics_save.elapsed() > Duration::from_secs(15) && !self.metrics.map.is_empty() {
+            self.metrics.save_history();
+            self.last_metrics_save = Instant::now();
         }
 
         // Hidden to the tray: keep polling/notifications above, but don't draw the window
@@ -3903,6 +4063,9 @@ impl eframe::App for App {
         self.delete_dialog(ctx, &p);
         self.upgrade_dialog(ctx, &p);
         self.cont_dialog(ctx, &p);
+        if self.folder_picker.is_none() {
+            self.edit_dest_dialog(ctx, &p);
+        }
         self.folder_picker_dialog(ctx, &p);
     }
 }
@@ -3967,7 +4130,7 @@ impl App {
             );
             ui.add_space(8.0);
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (r1.lost_focus() || r2.lost_focus()) && enter {
+            if enter && (!self.host.trim().is_empty() || !self.user.trim().is_empty() || r1.has_focus() || r2.has_focus()) {
                 submit = true;
             }
             if button(ui, p, tr!("Bejelentkezés", "Sign in"), Variant::Primary, !self.connecting, true).clicked() {
@@ -4027,7 +4190,7 @@ impl App {
                 ));
                 ui.add(
                     TextEdit::singleline(&mut self.smb_host)
-                        .hint_text("pl. MYNAS")
+                        .hint_text(tr!("pl. MYNAS", "e.g. MYNAS"))
                         .desired_width(f32::INFINITY)
                         .margin(vec2(10.0, 8.0)),
                 );
@@ -4080,6 +4243,7 @@ impl App {
         if save_settings {
             self.cfg.smb_host = self.smb_host.clone();
             self.cfg.ssh_port = self.ssh_port.clone();
+            self.cfg.dest = self.dest.trim().to_string();
             save_config(&self.cfg);
             self.show_settings = false;
             self.info(tr!("Beállítások elmentve.", "Settings saved."));
@@ -4124,7 +4288,8 @@ impl App {
             .filter(|t| task_has_files(t))
             .map(|t| t.id.clone())
             .collect();
-        let (mut do_pause, mut do_resume, mut do_delete, mut clear) = (false, false, false, false);
+        let (mut do_pause, mut do_resume, mut do_delete, mut clear, mut do_edit_dest) =
+            (false, false, false, false, false);
         // Align the bar with the centered content/cards (same side margin as the page content)
         let side = ((ctx.screen_rect().width() - 960.0) / 2.0).max(20.0);
         egui::TopBottomPanel::bottom("selection_bar")
@@ -4159,6 +4324,15 @@ impl App {
                     {
                         do_resume = true;
                     }
+                    if button(ui, p, tr!("Célmappa…", "Destination…"), Variant::Outline, true, false)
+                        .on_hover_text(tr!(
+                            "A kijelölt feladatok célmappájának módosítása",
+                            "Change the destination folder of the selected tasks"
+                        ))
+                        .clicked()
+                    {
+                        do_edit_dest = true;
+                    }
                     if button(ui, p, tr!("Törlés", "Delete"), Variant::Destructive, true, false)
                         .on_hover_text(tr!("A kijelölt feladatok törlése (fájlokkal vagy anélkül)", "Delete the selected tasks (with or without files)"))
                         .clicked()
@@ -4179,10 +4353,20 @@ impl App {
         if do_delete && !ids.is_empty() {
             self.confirm_delete = Some(DeleteReq {
                 title: trf!("{} kijelölt feladat", "{} selected tasks", ids.len()),
-                ids,
+                ids: ids.clone(),
                 file_ids,
                 files: false,
             });
+        }
+        if do_edit_dest && !ids.is_empty() {
+            let same = selected_tasks.iter().all(|t| t.dest == selected_tasks[0].dest);
+            let value = if same { selected_tasks[0].dest.clone() } else { String::new() };
+            let title = if ids.len() > 1 {
+                trf!("{} kijelölt feladat", "{} selected tasks", ids.len())
+            } else {
+                selected_tasks[0].title.clone()
+            };
+            self.edit_dest = Some(EditDestReq { ids, title, value });
         }
         if clear {
             self.selected.clear();
@@ -4195,11 +4379,12 @@ impl App {
         let mut upload_torrents = false;
         let mut pick_torrents = false;
         let mut browse_dest = false;
+        let mut save_dest = false;
         let has_torrents = !self.torrents.is_empty();
         let up_label = if has_torrents {
-            trf!("Torrentek feltöltése ({})", "Upload torrents ({})", self.torrents.len())
+            trf!("Torrentek hozzáadása ({})", "Add torrents ({})", self.torrents.len())
         } else {
-            tr!("Torrentek feltöltése", "Upload torrents").to_string()
+            tr!("Torrentek hozzáadása", "Add torrents").to_string()
         };
         card(ui, p, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -4216,23 +4401,38 @@ impl App {
                 // Left column: links and magnets
                 cols[0].spacing_mut().item_spacing.y = 6.0;
                 cols[0].label(RichText::new(tr!("Link / magnet", "Link / magnet")).font(bold(13.0)).color(p.fg));
-                cols[0].add(
-                    TextEdit::multiline(&mut self.links)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(tr!("https://…  vagy  magnet:?xt=…", "https://…  or  magnet:?xt=…"))
-                        .margin(vec2(10.0, 8.0)),
-                );
-                let has_links = !self.links.trim().is_empty();
-                if button(&mut cols[0], p, tr!("Linkek hozzáadása", "Add links"), Variant::Primary, has_links, false)
-                    .on_hover_text(tr!(
-                        "A megadott linkek/magnetek elküldése a Download Station-nek",
-                        "Send the given links/magnets to Download Station"
-                    ))
-                    .clicked()
-                {
-                    add_links = true;
-                }
+                Frame::none()
+                    .fill(p.faint)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(&mut cols[0], |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let links_resp = ui.add(
+                            TextEdit::multiline(&mut self.links)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(tr!("https://…  vagy  magnet:?xt=…", "https://…  or  magnet:?xt=…"))
+                                .margin(vec2(10.0, 8.0)),
+                        );
+                        if links_resp.has_focus()
+                            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                            && !self.links.trim().is_empty()
+                        {
+                            add_links = true;
+                        }
+                        ui.add_space(4.0);
+                        let has_links = !self.links.trim().is_empty();
+                        if button(ui, p, tr!("Linkek hozzáadása", "Add links"), Variant::Primary, has_links, false)
+                            .on_hover_text(tr!(
+                                "A megadott linkek/magnetek elküldése a Download Station-nek",
+                                "Send the given links/magnets to Download Station"
+                            ))
+                            .clicked()
+                        {
+                            add_links = true;
+                        }
+                    });
 
                 // Right column: torrent files
                 cols[1].spacing_mut().item_spacing.y = 6.0;
@@ -4325,8 +4525,8 @@ impl App {
                         ui.add_space(4.0);
                         if button(ui, p, &up_label, Variant::Primary, has_torrents, false)
                             .on_hover_text(tr!(
-                                "A kiválasztott torrent fájlok feltöltése a Download Station-be",
-                                "Upload the selected torrent files to Download Station"
+                                "A kiválasztott torrent fájlok hozzáadása a Download Station-höz",
+                                "Add the selected torrent files to Download Station"
                             ))
                             .clicked()
                         {
@@ -4344,7 +4544,7 @@ impl App {
                 let gap = ui.spacing().item_spacing.x;
                 let btn_w = 112.0;
                 let w = (ui.available_width() - btn_w - gap).max(120.0);
-                ui.add(
+                let dest_resp = ui.add(
                     TextEdit::singleline(&mut self.dest)
                         .hint_text(tr!(
                             "pl. letoltesek/film – üresen a Download Station alapértelmezett mappája",
@@ -4353,6 +4553,9 @@ impl App {
                         .desired_width(w)
                         .margin(vec2(10.0, 8.0)),
                 );
+                if dest_resp.lost_focus() {
+                    save_dest = true;
+                }
                 if button(ui, p, tr!("Tallózás…", "Browse…"), Variant::Outline, true, false)
                     .on_hover_text(tr!(
                         "Célmappa grafikus kiválasztása a NAS mappái közül",
@@ -4364,50 +4567,12 @@ impl App {
                 }
             });
         });
+        if save_dest {
+            self.persist_dest();
+        }
         if browse_dest {
-            let typed = self
-                .dest
-                .trim()
-                .trim_matches(['/', '\\'])
-                .replace('\\', "/");
-            let last = self.last_browse_path.clone();
-            let (request, fallback, retry_notice) = if !typed.is_empty() {
-                let typed_path = format!("/{}", typed);
-                let msg = if last.is_empty() {
-                    trf!(
-                        "A megadott célmappa nem található vagy nem érhető el: {}. A megosztott mappák listája jelenik meg.",
-                        "The typed destination folder was not found or is not accessible: {}. Showing shared folders.",
-                        typed_path
-                    )
-                } else {
-                    trf!(
-                        "A megadott célmappa nem található vagy nem érhető el: {}. A legutóbbi mappából indulunk.",
-                        "The typed destination folder was not found or is not accessible: {}. Starting from the last folder.",
-                        typed_path
-                    )
-                };
-                (
-                    Some(typed_path),
-                    Some(if last.is_empty() { None } else { Some(last) }),
-                    Some(msg),
-                )
-            } else if !last.is_empty() {
-                let msg = trf!(
-                    "A legutóbbi mappa már nem érhető el: {}. A megosztott mappák listája jelenik meg.",
-                    "The last folder is no longer available: {}. Showing shared folders.",
-                    last
-                );
-                (Some(last), Some(None), Some(msg))
-            } else {
-                (None, None, None)
-            };
-            self.folder_picker = Some(FolderPicker {
-                loading: true,
-                fallback_request: fallback,
-                retry_notice,
-                ..Default::default()
-            });
-            let _ = self.tx.send(Cmd::ListFolders(request));
+            let typed = self.dest.clone();
+            self.open_folder_picker(&typed, PickerTarget::AddForm);
         }
         if pick_torrents {
             if let Some(paths) = rfd::FileDialog::new()
@@ -4459,6 +4624,7 @@ impl App {
         let mut refresh = false;
         let mut row_act: Option<(usize, RowAction)> = None;
         let mut file_act: Option<(usize, usize)> = None;
+        let mut edit_dest_req: Option<EditDestReq> = None;
         let mut select_finished = false;
         let mut select_unfinished = false;
         let mut select_all = false;
@@ -4563,6 +4729,20 @@ impl App {
                             if let Some(fi) = task_detail(ui, p, t) {
                                 file_act = Some((i, fi));
                             }
+                            ui.add_space(6.0);
+                            if button(ui, p, tr!("Célmappa módosítása…", "Change destination…"), Variant::Outline, true, false)
+                                .on_hover_text(tr!(
+                                    "A feladat célmappájának átírása (pl. ha áthelyezted a fájlokat)",
+                                    "Change the task's destination folder (e.g. if you moved the files)"
+                                ))
+                                .clicked()
+                            {
+                                edit_dest_req = Some(EditDestReq {
+                                    ids: vec![t.id.clone()],
+                                    title: t.title.clone(),
+                                    value: t.dest.clone(),
+                                });
+                            }
                             if t.status != "finished" {
                                 ui.add_space(10.0);
                                 let ch = Chart::new(
@@ -4596,6 +4776,7 @@ impl App {
                 .filter(|l| !l.is_empty())
                 .collect();
             if !uris.is_empty() {
+                self.persist_dest();
                 let _ = self.tx.send(Cmd::Add { uris, files: Vec::new(), dest: self.dest.clone() });
                 self.links.clear();
             }
@@ -4603,6 +4784,7 @@ impl App {
         if upload_torrents {
             let files = std::mem::take(&mut self.torrents);
             if !files.is_empty() {
+                self.persist_dest();
                 let _ = self.tx.send(Cmd::Add { uris: Vec::new(), files, dest: self.dest.clone() });
             }
         }
@@ -4679,6 +4861,9 @@ impl App {
                 Ok(path) => self.info(trf!("Megnyitva: {}", "Opened: {}", path)),
                 Err(e) => self.error(e),
             }
+        }
+        if let Some(req) = edit_dest_req {
+            self.edit_dest = Some(req);
         }
     }
 
@@ -5079,6 +5264,79 @@ impl App {
         }
     }
 
+    fn edit_dest_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some(req) = self.edit_dest.clone() else {
+            return;
+        };
+        let (mut save, mut cancel, mut browse) = (false, false, false);
+        let mut value = req.value.clone();
+        let esc = modal_w(ctx, p, self.dark, "edit_dest", 440.0, |ui| {
+            ui.label(
+                RichText::new(tr!("Célmappa módosítása", "Change destination folder"))
+                    .font(bold(16.0))
+                    .color(p.fg),
+            );
+            ui.add(egui::Label::new(muted(p, format!("„{}”", req.title))).wrap(true));
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    tr!(
+                        "Add meg az új célmappát a NAS megosztott mappájához viszonyítva, pl. homes/user/Downloads, vagy válaszd ki tallózással.",
+                        "Enter the new destination relative to a NAS shared folder, e.g. homes/user/Downloads, or choose it with Browse."
+                    ),
+                ))
+                .wrap(true),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let btn_w = 112.0;
+                let w = (ui.available_width() - btn_w - gap).max(140.0);
+                let value_resp = ui.add(
+                    TextEdit::singleline(&mut value)
+                        .hint_text(tr!("pl. homes/nev/Downloads", "e.g. homes/name/Downloads"))
+                        .desired_width(w)
+                        .margin(vec2(10.0, 8.0)),
+                );
+                if value_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !value.trim().is_empty() {
+                    save = true;
+                }
+                if button(ui, p, tr!("Tallózás…", "Browse…"), Variant::Outline, true, false).clicked() {
+                    browse = true;
+                }
+            });
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, p, tr!("Mentés", "Save"), Variant::Primary, !value.trim().is_empty(), false).clicked() {
+                    save = true;
+                }
+                if button(ui, p, tr!("Mégse", "Cancel"), Variant::Outline, true, false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if browse {
+            let mut req = req;
+            req.value = value.clone();
+            self.edit_dest = Some(req);
+            self.open_folder_picker(&value, PickerTarget::EditDest);
+        } else if save {
+            let dest = value.trim().trim_matches(['/', '\\']).replace('\\', "/");
+            if !dest.is_empty() {
+                let _ = self.tx.send(Cmd::EditDest { ids: req.ids, dest });
+                self.edit_dest = None;
+                self.info(tr!("Célmappa módosítása…", "Changing destination…"));
+            }
+        } else if cancel || esc {
+            self.edit_dest = None;
+        } else {
+            let mut req = req;
+            req.value = value;
+            self.edit_dest = Some(req);
+        }
+    }
+
     fn folder_picker_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
         let Some(fp) = self.folder_picker.clone() else {
             return;
@@ -5186,11 +5444,21 @@ impl App {
             let _ = self.tx.send(Cmd::ListFolders(next));
         } else if choose {
             if !fp.path.is_empty() {
+                let dest = fp.path.trim_start_matches('/').trim_end_matches('/').to_string();
                 self.last_browse_path = fp.path.clone();
-                self.dest = fp.path.trim_start_matches('/').trim_end_matches('/').to_string();
                 self.folder_picker = None;
-                let dest = self.dest.clone();
-                self.info(trf!("Célmappa kiválasztva: {}", "Destination folder selected: {}", dest));
+                match fp.target {
+                    PickerTarget::AddForm => {
+                        self.dest = dest.clone();
+                        self.persist_dest();
+                        self.info(trf!("Célmappa kiválasztva: {}", "Destination folder selected: {}", dest));
+                    }
+                    PickerTarget::EditDest => {
+                        if let Some(edit) = self.edit_dest.as_mut() {
+                            edit.value = dest;
+                        }
+                    }
+                }
             }
         } else if cancel || esc {
             self.folder_picker = None;
@@ -5379,6 +5647,12 @@ struct Pt {
     v: f32,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct HistoryFile {
+    #[serde(default)]
+    series: HashMap<String, Vec<(i64, f32)>>,
+}
+
 /// Named time series (key → samples). Every chart is drawn from this.
 #[derive(Default)]
 struct Metrics {
@@ -5387,6 +5661,76 @@ struct Metrics {
 }
 
 impl Metrics {
+    fn load_history(&mut self) {
+        self.load_history_from(&history_path());
+    }
+
+    fn load_history_from(&mut self, path: &std::path::Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(file) = serde_json::from_str::<HistoryFile>(&text) else {
+            return;
+        };
+        let now = Instant::now();
+        let now_wall = chrono::Local::now();
+        for (key, mut samples) in file.series {
+            if key.starts_with("t:") || samples.is_empty() {
+                continue;
+            }
+            samples.sort_by_key(|x| x.0);
+            let mut q = VecDeque::new();
+            for (ts, v) in samples {
+                if !v.is_finite() {
+                    continue;
+                }
+                let age = (now_wall.timestamp() - ts) as f32;
+                if age < -300.0 || age > HIST_MAX + 60.0 {
+                    continue;
+                }
+                let age = age.max(0.0);
+                let t = now.checked_sub(Duration::from_secs_f32(age)).unwrap_or(now);
+                let wall = chrono::Local.timestamp_opt(ts, 0).single().unwrap_or(now_wall);
+                q.push_back(Pt { t, wall, v });
+            }
+            if !q.is_empty() {
+                self.map.insert(key, q);
+            }
+        }
+    }
+
+    fn save_history(&self) {
+        self.save_history_to(&history_path());
+    }
+
+    fn save_history_to(&self, path: &std::path::Path) {
+        let now_ts = chrono::Local::now().timestamp();
+        let mut file = HistoryFile::default();
+        for (key, q) in &self.map {
+            if key.starts_with("t:") {
+                continue;
+            }
+            let mut pts: Vec<(i64, f32)> = q
+                .iter()
+                .filter_map(|p| {
+                    let ts = p.wall.timestamp();
+                    let age = (now_ts - ts).max(0) as f32;
+                    (age <= HIST_MAX + 60.0).then_some((ts, p.v))
+                })
+                .collect();
+            if !pts.is_empty() {
+                pts.sort_by_key(|x| x.0);
+                file.series.insert(key.clone(), pts);
+            }
+        }
+        if file.series.is_empty() {
+            return;
+        }
+        if let Ok(s) = serde_json::to_string(&file) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+
     /// New measurement round: the following `put` calls all get the same timestamp
     fn begin(&mut self) {
         self.stamp = Some((Instant::now(), chrono::Local::now()));
@@ -6323,6 +6667,25 @@ mod tests {
         assert_eq!(fmt_ts(0), "–");
         assert!(!fmt_ts(1781000000).contains('–'));
         assert_ne!(task_eta(t), tr!("Nem áll rendelkezésre", "Not available"));
+    }
+
+    #[test]
+    fn metrics_history_roundtrip() {
+        let path = std::env::temp_dir().join(format!("synodash_history_test_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut m = Metrics::default();
+        m.begin();
+        m.put("dl:down", 1234.0);
+        m.put("dl:up", 56.0);
+        m.put("t:dbid_1:down", 999.0);
+        m.gc();
+        m.save_history_to(&path);
+        let mut loaded = Metrics::default();
+        loaded.load_history_from(&path);
+        assert!(loaded.get("dl:down").is_some());
+        assert!(loaded.get("dl:up").is_some());
+        assert!(loaded.get("t:dbid_1:down").is_none());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

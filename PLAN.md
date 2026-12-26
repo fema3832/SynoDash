@@ -14,7 +14,8 @@ telemetry.
   list, pause, resume, stop and delete tasks with optional files, open downloaded
   files, multi-select batch actions, completion notifications and a Windows tray
   icon; expandable task details (destination, username, URL, timestamps, ETA,
-  files, trackers).
+  files, trackers), editable task destination, saved destination folder, persistent
+  chart history (`history.json`).
 - NAS dashboard: load, memory, network, disk and temperature charts, volumes,
   disks, Docker containers and S.M.A.R.T. data.
 - DSM maintenance over SSH: update checks, package upgrades, container

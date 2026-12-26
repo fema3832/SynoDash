@@ -64,7 +64,8 @@ The UI is built with Rust and [egui/eframe], works on Windows, Linux and macOS, 
 
 - **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, delete tasks with or without their files, open downloaded files directly from the task's file list, and multi-select tasks for batch actions.
 - **Notifications and tray icon** — a desktop notification appears with the name of each finished download, and the Windows system tray icon shows active download counts/speeds plus quick show / pause all / resume all / quit actions. Closing the window keeps SynoDash running in the tray; use the tray's **Quit** action to exit.
-- **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times, estimated time left, torrent files and tracker statuses.
+- **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times, estimated time left, torrent files and tracker statuses. The last hour of chart history is saved to `history.json` and restored on the next launch.
+- **Destination management** — the destination folder for new downloads is remembered in `config.json`; existing tasks (one or several) can have their destination changed from the task details or the multi-select bar, with the graphical NAS folder picker.
 - **NAS dashboard** — load, memory, network, disk and temperature history charts, volumes, disks, Docker containers and S.M.A.R.T. data.
 - **DSM maintenance** — DSM update check / download / install, package upgrades, container actions and custom SSH commands.
 - **2-step verification support** — a device token is stored after the first sign-in, so you do not need to enter a code every time.
@@ -173,7 +174,7 @@ cargo run --release
 
 ## Configuration
 
-SynoDash stores only non-secret settings (address, username, language, theme, device token, SSH port and host-key fingerprint):
+SynoDash stores only non-secret settings (address, username, language, theme, device token, SSH port, host-key fingerprint and the last destination folder) in `config.json`, plus the last hour of chart history in `history.json` next to it:
 
 | Platform | Config file |
 |---|---|
