@@ -362,6 +362,8 @@ struct Task {
     files: Vec<TaskFile>,
     /// Trackers with the last announce status (BT tasks)
     trackers: Vec<TaskTracker>,
+    /// Download Station error detail code when status is "error"
+    error_detail: String,
 }
 
 #[derive(Debug)]
@@ -563,6 +565,7 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
                 completed_time: num(&det["completed_time"]).unwrap_or(0) as i64,
                 files,
                 trackers,
+                error_detail: t["status_extra"]["error_detail"].as_str().unwrap_or("").to_string(),
             });
         }
     }
@@ -852,6 +855,21 @@ impl Session {
             p.push(("force_complete", "false".into()));
         }
         self.call("DownloadStation/task.cgi", p).map(|_| ())
+    }
+
+    fn complete_tasks(&mut self, ids: &[String]) -> Result<(), String> {
+        for id in ids {
+            self.call(
+                "entry.cgi",
+                vec![
+                    ("api", "SYNO.DownloadStation2.Task.Complete".into()),
+                    ("version", "1".into()),
+                    ("method", "start".into()),
+                    ("id", id.clone()),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Change the destination folder of one or more existing tasks
@@ -1175,6 +1193,8 @@ enum Cmd {
     Delete { ids: Vec<String>, files: bool, file_ids: Vec<String> },
     /// Change destination folder of existing tasks
     EditDest { ids: Vec<String>, dest: String },
+    /// Mark task(s) as completed in Download Station (clears e.g. missing-file errors)
+    Complete(Vec<String>),
     /// None lists shared folders; Some(path) lists subfolders of that path
     ListFolders(Option<String>),
     SysInfo,
@@ -1279,6 +1299,11 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                             tr!("Célmappa módosítva.", "Destination changed.").to_string()
                         };
                         Some(Event::Info(msg))
+                    }),
+                    Cmd::Complete(ids) => s.complete_tasks(&ids).map(|_| {
+                        Some(Event::Info(
+                            tr!("Feladat befejezettnek jelölve.", "Task marked as finished.").into(),
+                        ))
                     }),
                     Cmd::ListFolders(path) => {
                         let res = match path {
@@ -2978,6 +3003,25 @@ fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
         });
 }
 
+fn error_detail_text(code: &str) -> String {
+    match code {
+        "" => "–".into(),
+        "file_not_exist" => tr!(
+            "A torrent fájljai nem találhatók az eredeti nevükön és helyükön (valószínűleg át lettek nevezve vagy áthelyezve).",
+            "The torrent files are not found under their original names/location (probably renamed or moved)."
+        )
+        .into(),
+        "destination_not_exist" => tr!("A célmappa nem létezik.", "The destination folder does not exist.").into(),
+        "destination_denied" => tr!("A célmappához nincs jogosultság.", "Permission denied for the destination folder.").into(),
+        "disk_full" => tr!("Megtelt a lemez.", "The disk is full.").into(),
+        "quota_reached" => tr!("Elérted a kvótát.", "Quota reached.").into(),
+        "broken_link" => tr!("A letöltési link érvénytelen.", "The download link is broken.").into(),
+        "torrent_duplicate" => tr!("Ez a torrent már szerepel a listában.", "This torrent is already in the list.").into(),
+        "timeout" => tr!("Időtúllépés történt.", "The operation timed out.").into(),
+        other => other.to_string(),
+    }
+}
+
 /// All task details Download Station reports (destination, URL, timestamps, …)
 /// Returns the clicked file index if a file's open button was pressed.
 fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
@@ -2998,6 +3042,22 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
         task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
     }
     task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
+    if t.status == "error" || !t.error_detail.is_empty() {
+        task_detail_row(ui, p, tr!("Hiba oka", "Error reason"), &error_detail_text(&t.error_detail));
+        if t.status == "error" && (t.error_detail == "file_not_exist" || (t.size > 0 && t.downloaded >= t.size)) {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    tr!(
+                        "Átnevezés vagy áthelyezés után a torrent csak akkor tudna seedelni, ha az eredeti fájlnevek és mappaszerkezet ismét megvannak. A hibás feladatot befejezettnek jelölheted, vagy törölheted a fájlok megtartásával.",
+                        "After renaming/moving, the torrent can only seed again if the original file names and folder structure exist again. You can mark the errored task as finished, or delete it while keeping the files."
+                    ),
+                ))
+                .wrap(true),
+            );
+        }
+    }
 
     if !t.files.is_empty() || !t.title.trim().is_empty() {
         ui.add_space(4.0);
@@ -4625,6 +4685,8 @@ impl App {
         let mut row_act: Option<(usize, RowAction)> = None;
         let mut file_act: Option<(usize, usize)> = None;
         let mut edit_dest_req: Option<EditDestReq> = None;
+        let mut complete_ids: Vec<String> = Vec::new();
+        let mut delete_keep_req: Option<DeleteReq> = None;
         let mut select_finished = false;
         let mut select_unfinished = false;
         let mut select_all = false;
@@ -4730,19 +4792,46 @@ impl App {
                                 file_act = Some((i, fi));
                             }
                             ui.add_space(6.0);
-                            if button(ui, p, tr!("Célmappa módosítása…", "Change destination…"), Variant::Outline, true, false)
-                                .on_hover_text(tr!(
-                                    "A feladat célmappájának átírása (pl. ha áthelyezted a fájlokat)",
-                                    "Change the task's destination folder (e.g. if you moved the files)"
-                                ))
-                                .clicked()
-                            {
-                                edit_dest_req = Some(EditDestReq {
-                                    ids: vec![t.id.clone()],
-                                    title: t.title.clone(),
-                                    value: t.dest.clone(),
-                                });
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if button(ui, p, tr!("Célmappa módosítása…", "Change destination…"), Variant::Outline, true, false)
+                                    .on_hover_text(tr!(
+                                        "A feladat célmappájának átírása (pl. ha áthelyezted a fájlokat)",
+                                        "Change the task's destination folder (e.g. if you moved the files)"
+                                    ))
+                                    .clicked()
+                                {
+                                    edit_dest_req = Some(EditDestReq {
+                                        ids: vec![t.id.clone()],
+                                        title: t.title.clone(),
+                                        value: t.dest.clone(),
+                                    });
+                                }
+                                if t.status == "error" {
+                                    if button(ui, p, tr!("Befejezettnek jelölése", "Mark as finished"), Variant::Outline, true, false)
+                                        .on_hover_text(tr!(
+                                            "A hibás feladat lezárása anélkül, hogy az eredeti fájlneveket vissza kellene állítani",
+                                            "Close the errored task without restoring the original file names"
+                                        ))
+                                        .clicked()
+                                    {
+                                        complete_ids.push(t.id.clone());
+                                    }
+                                    if button(ui, p, tr!("Törlés (fájlok megtartása)", "Delete (keep files)"), Variant::Outline, true, false)
+                                        .on_hover_text(tr!(
+                                            "A feladat eltávolítása a Download Stationből, a fájlok a NAS-on maradnak",
+                                            "Remove the task from Download Station; the files stay on the NAS"
+                                        ))
+                                        .clicked()
+                                    {
+                                        delete_keep_req = Some(DeleteReq {
+                                            ids: vec![t.id.clone()],
+                                            title: t.title.clone(),
+                                            file_ids: Vec::new(),
+                                            files: false,
+                                        });
+                                    }
+                                }
+                            });
                             if t.status != "finished" {
                                 ui.add_space(10.0);
                                 let ch = Chart::new(
@@ -4864,6 +4953,12 @@ impl App {
         }
         if let Some(req) = edit_dest_req {
             self.edit_dest = Some(req);
+        }
+        if !complete_ids.is_empty() {
+            let _ = self.tx.send(Cmd::Complete(complete_ids));
+        }
+        if let Some(req) = delete_keep_req {
+            self.confirm_delete = Some(req);
         }
     }
 
@@ -6608,6 +6703,7 @@ mod tests {
                 "title": "movie.mkv",
                 "size": "123456",
                 "status": "downloading",
+                "status_extra": { "error_detail": "file_not_exist" },
                 "additional": {
                     "detail": {
                         "destination": "MYNAS/FILMEK",
@@ -6655,6 +6751,7 @@ mod tests {
         assert_eq!(t.username, "demo");
         assert_eq!(t.create_time, 1781000000);
         assert_eq!(t.completed_time, 0);
+        assert_eq!(t.error_detail, "file_not_exist");
         assert_eq!(t.files.len(), 1);
         assert_eq!(t.files[0].filename, "movie.mkv");
         assert_eq!(t.files[0].size, 123456);
@@ -6736,6 +6833,7 @@ mod tests {
                 TaskTracker { url: "udp://tracker.example.test:1337/announce".into(), status: "Success".into(), seeds: 12, peers: 3 },
                 TaskTracker { url: "https://bad.example.test/announce".into(), status: "Error".into(), seeds: 0, peers: 0 },
             ],
+            error_detail: String::new(),
         };
         let mut f = |ctx: &egui::Context| {
             egui::CentralPanel::default().show(ctx, |ui| {

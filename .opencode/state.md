@@ -26,6 +26,8 @@
 - Added edit destination for one task (expanded details) or selected tasks (selection bar).
 - Persisted chart/metrics history to `history.json` (last hour, excluding per-task ephemeral series) with load on startup and unit test roundtrip.
 - Added QoL: Enter submits login from any login field; Ctrl+Enter adds links; localized hint fix.
+- Added Download Station `status_extra.error_detail` parsing/localized reason display; error tasks can be marked finished (`SYNO.DownloadStation2.Task.Complete`) or deleted keeping files.
+- Note: renamed/moved torrent files cannot seed unless original paths/names are restored (or hardlinked); changing destination alone does not fix that.
 
 ## Next steps
 - Release build after closing running `synodash.exe`; verify GitHub Actions Windows/Linux/macOS build.

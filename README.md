@@ -159,7 +159,7 @@ cargo run --release
 3. Use the **Downloads** tab to manage tasks:
 
    - **Add** — paste links or magnet URIs and click **Add links**, or choose `.torrent` files (or drag them onto the window) and click **Upload torrents**. The destination folder can be typed or chosen with the graphical **Browse…** folder picker (NAS shared folders and subfolders). The picker remembers the last opened/selected folder during the session, and if a typed destination exists it opens directly in that folder; otherwise it falls back to the last/root folder with a notice.
-   - **Details** — click a task row to expand its destination folder, username, URL, timestamps, estimated time left, contained files and tracker statuses (plus the live speed chart while active).
+   - **Details** — click a task row to expand its destination folder, username, URL, timestamps, estimated time left, contained files, tracker statuses and the exact Download Station error reason when a task has failed (plus the live speed chart while active). Errored torrents whose files were renamed/moved can be marked finished or deleted while keeping the files.
    - **Multi-select** — tick the checkbox on several tasks (or use the quick **Finished** / **Unfinished** / **All** selectors) to pause, resume/seed or delete them together.
    - ⏸ **Pause** / ▶ **Resume** — only enabled when valid for the current task state.
    - ⏹ **Stop** — removes the task from Download Station after confirmation. Downloaded files stay on the NAS unless you choose to delete them.
