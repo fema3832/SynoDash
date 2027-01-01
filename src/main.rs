@@ -78,6 +78,8 @@ struct Config {
     qb_url: String,
     /// qBittorrent WebUI username
     qb_user: String,
+    /// Tracker tags hidden from the "Show" tracker dropdown (case-insensitive)
+    tracker_blacklist: Vec<String>,
 }
 
 fn config_dir() -> std::path::PathBuf {
@@ -355,10 +357,23 @@ mod tray {
 // ───────────────────────── Single instance ─────────────────────────
 
 mod single_instance {
-    /// Keeps the single-instance mutex alive for the lifetime of the process.
+    #[cfg(windows)]
+    static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(windows)]
+    const SHOW_EVENT_NAME: &str = "Local\\SynoDashShowEvent";
+
+    #[cfg(windows)]
+    fn wide(s: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Keeps the single-instance mutex and cross-process show event alive.
     #[cfg(windows)]
     pub struct Guard {
         handle: isize,
+        show_event: isize,
     }
 
     #[cfg(windows)]
@@ -369,7 +384,12 @@ mod single_instance {
                 fn CloseHandle(handle: isize) -> i32;
             }
             unsafe {
-                CloseHandle(self.handle);
+                if self.handle != 0 {
+                    CloseHandle(self.handle);
+                }
+                if self.show_event != 0 {
+                    CloseHandle(self.show_event);
+                }
             }
         }
     }
@@ -378,32 +398,29 @@ mod single_instance {
     impl Guard {
         /// Returns `None` if another SynoDash instance already owns the mutex.
         pub fn acquire() -> Option<Self> {
-            use std::os::windows::ffi::OsStrExt;
             const ERROR_ALREADY_EXISTS: u32 = 183;
             #[link(name = "kernel32")]
             extern "system" {
                 fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+                fn CreateEventW(attrs: *const std::ffi::c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> isize;
                 fn GetLastError() -> u32;
+                fn CloseHandle(handle: isize) -> i32;
             }
-            let name: Vec<u16> = std::ffi::OsStr::new("Local\\SynoDashSingleInstance")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let name = wide("Local\\SynoDashSingleInstance");
             unsafe {
                 let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
                 if handle == 0 {
                     // Never block startup if the mutex cannot be created.
-                    return Some(Guard { handle: 0 });
+                    return Some(Guard { handle: 0, show_event: 0 });
                 }
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    #[link(name = "kernel32")]
-                    extern "system" {
-                        fn CloseHandle(handle: isize) -> i32;
-                    }
                     CloseHandle(handle);
                     return None;
                 }
-                Some(Guard { handle })
+                // Auto-reset event used to wake this instance when a second launch asks it to show.
+                let event_name = wide(SHOW_EVENT_NAME);
+                let show_event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+                Some(Guard { handle, show_event })
             }
         }
     }
@@ -415,6 +432,76 @@ mod single_instance {
     impl Guard {
         pub fn acquire() -> Option<Self> {
             Some(Guard)
+        }
+    }
+
+    /// Signals the running instance to leave hidden/tray state and repaint its UI.
+    /// Returns false if the event does not exist (e.g. old instance or non-Windows).
+    #[cfg(windows)]
+    pub fn signal_show() -> bool {
+        const EVENT_MODIFY_STATE: u32 = 0x0002;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+            fn SetEvent(handle: isize) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let name = wide(SHOW_EVENT_NAME);
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if h == 0 {
+                return false;
+            }
+            let ok = SetEvent(h) != 0;
+            CloseHandle(h);
+            ok
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn signal_show() -> bool {
+        false
+    }
+
+    /// Spawns the Windows listener thread that waits for a second launch / show
+    /// request, restores the native window and asks the UI thread to clear `hidden`.
+    #[cfg(windows)]
+    pub fn start_show_listener(ctx: eframe::egui::Context) {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+            fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        }
+        let name = wide(SHOW_EVENT_NAME);
+        std::thread::spawn(move || unsafe {
+            let h = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
+            if h == 0 {
+                return;
+            }
+            loop {
+                // 0 = WAIT_OBJECT_0 (auto-reset event consumed by this wait)
+                if WaitForSingleObject(h, 0xFFFF_FFFF) == 0 {
+                    focus_existing();
+                    SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_show_listener(_ctx: eframe::egui::Context) {}
+
+    /// True once after a cross-process show request arrived.
+    pub fn take_show_request() -> bool {
+        #[cfg(windows)]
+        {
+            SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -2593,21 +2680,293 @@ fn task_progress_summary(t: &Task, done: bool) -> String {
     }
 }
 
-/// Popularity, ratio and uploaded amount shown on the collapsed row for torrents.
-fn task_stats_summary(t: &Task) -> String {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskStatKind {
+    Popularity,
+    Ratio,
+    Uploaded,
+}
+
+/// Collapsed-row torrent stats as separate styled segments (colored in the row;
+/// the expanded detail view still shows them as plain rows).
+fn task_stat_parts(t: &Task) -> Vec<(TaskStatKind, String)> {
     if t.kind == "bt" {
-        trf!(
-            "Népszerűség: {} · Arány: {} · Feltöltve: {}",
-            "Popularity: {} · Ratio: {} · Uploaded: {}",
-            fmt_ratio(t.popularity),
-            fmt_ratio(t.ratio),
-            fmt_bytes(t.uploaded)
-        )
+        let mut parts = Vec::new();
+        // Popularity stays unknown (omitted) for fresh tasks / clients without the metric.
+        if t.popularity > 0.0 {
+            parts.push((
+                TaskStatKind::Popularity,
+                trf!("Népszerűség: {}", "Popularity: {}", fmt_ratio(t.popularity)),
+            ));
+        }
+        let ratio_txt = if t.ratio > 1.0 {
+            trf!("Arány: {} (>1)", "Ratio: {} (>1)", fmt_ratio(t.ratio))
+        } else {
+            trf!("Arány: {}", "Ratio: {}", fmt_ratio(t.ratio))
+        };
+        parts.push((TaskStatKind::Ratio, ratio_txt));
+        parts.push((
+            TaskStatKind::Uploaded,
+            if t.downloaded > 0 {
+                trf!(
+                    "Feltöltve: {} / Letöltve: {}",
+                    "Uploaded: {} / Downloaded: {}",
+                    fmt_bytes(t.uploaded),
+                    fmt_bytes(t.downloaded)
+                )
+            } else {
+                trf!("Feltöltve: {}", "Uploaded: {}", fmt_bytes(t.uploaded))
+            },
+        ));
+        parts
     } else if t.uploaded > 0 {
-        trf!("Feltöltve: {}", "Uploaded: {}", fmt_bytes(t.uploaded))
+        vec![(
+            TaskStatKind::Uploaded,
+            if t.downloaded > 0 {
+                trf!(
+                    "Feltöltve: {} / Letöltve: {}",
+                    "Uploaded: {} / Downloaded: {}",
+                    fmt_bytes(t.uploaded),
+                    fmt_bytes(t.downloaded)
+                )
+            } else {
+                trf!("Feltöltve: {}", "Uploaded: {}", fmt_bytes(t.uploaded))
+            },
+        )]
     } else {
-        String::new()
+        Vec::new()
     }
+}
+
+fn stat_color(p: &Pal, kind: TaskStatKind) -> Color32 {
+    let dark = p.fg.r() > 128;
+    let c = |d: (u8, u8, u8), l: (u8, u8, u8)| {
+        if dark {
+            Color32::from_rgb(d.0, d.1, d.2)
+        } else {
+            Color32::from_rgb(l.0, l.1, l.2)
+        }
+    };
+    match kind {
+        // Light variants are darkened to meet WCAG AA (4.5:1) on the white card.
+        TaskStatKind::Popularity => c((96, 165, 250), (37, 99, 235)),
+        TaskStatKind::Ratio => c((74, 222, 128), (21, 128, 61)),
+        TaskStatKind::Uploaded => c((251, 191, 36), (146, 64, 14)),
+    }
+}
+
+/// Derives a short human-readable tracker tag from its announce URL:
+/// `tracker.huntorrent.net:8880` -> `HunTorrent` (known names + title-cased fallback).
+fn tracker_display_name(url: &str) -> String {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let no_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(raw);
+    let authority = no_scheme.split('/').next().unwrap_or(no_scheme).trim();
+    let host = if authority.starts_with('[') {
+        authority.trim_start_matches('[').split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return String::new();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let generic = [
+        "tracker", "track", "tr", "t", "announce", "announcement", "bt", "www", "open", "public",
+        "ipv6", "ipv4", "ssl", "tls", "http", "https", "udp", "ws", "wss", "dht", "cdn", "static",
+        "co", "com", "net", "org", "ac", "gov", "edu", "eu", "pp", "biz", "info", "nom", "or",
+        "ne", "go", "mil", "nic", "sch",
+    ];
+    let upto = labels.len().saturating_sub(1).max(1);
+    let mut label = "";
+    for candidate in labels[..upto].iter().rev() {
+        if !generic.contains(&candidate.to_ascii_lowercase().as_str()) {
+            label = candidate;
+            break;
+        }
+    }
+    if label.is_empty() {
+        label = labels.first().copied().unwrap_or(&host);
+    }
+    let lower = label.to_ascii_lowercase();
+    if let Some(known) = match lower.as_str() {
+        "huntorrent" => Some("HunTorrent"),
+        "rutracker" => Some("RuTracker"),
+        "opentrackr" => Some("OpenTrackr"),
+        "opentracker" => Some("OpenTracker"),
+        "ncore" => Some("nCore"),
+        "filelist" => Some("FileList"),
+        "torrentleech" => Some("TorrentLeech"),
+        "iptorrents" => Some("IPTorrents"),
+        "bittorrent" => Some("BitTorrent"),
+        _ => None,
+    } {
+        return known.to_string();
+    }
+    let mut out = String::new();
+    for part in label.split(['-', '_']) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(&chars.as_str().to_ascii_lowercase());
+        }
+    }
+    if out.is_empty() {
+        host
+    } else {
+        out
+    }
+}
+
+/// Unique tracker display tags for a task, in announce-list order.
+fn task_tracker_tags(t: &Task) -> Vec<String> {
+    let mut out = Vec::new();
+    for tracker in &t.trackers {
+        let name = tracker_display_name(&tracker.url);
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn tracker_filter_matches(t: &Task, tag: Option<&str>) -> bool {
+    match tag {
+        None => true,
+        Some(tag) => task_tracker_tags(t).iter().any(|name| name == tag),
+    }
+}
+
+fn ratio_filter_matches(t: &Task, only_over_one: bool) -> bool {
+    !only_over_one || t.ratio > 1.0
+}
+
+/// Trims and deduplicates tracker tags case-insensitively, keeping the first spelling.
+fn normalize_tracker_blacklist(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in list {
+        let tag = part.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if out.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+            continue;
+        }
+        out.push(tag.to_string());
+    }
+    out
+}
+
+/// Adds/removes a tracker tag from the hidden list (case-insensitive).
+fn set_tracker_hidden(blacklist: &mut Vec<String>, tag: &str, hidden: bool) {
+    let tag = tag.trim();
+    let pos = blacklist
+        .iter()
+        .position(|b| b.trim().eq_ignore_ascii_case(tag));
+    if hidden {
+        if pos.is_none() && !tag.is_empty() {
+            blacklist.push(tag.to_string());
+        }
+    } else if let Some(i) = pos {
+        blacklist.remove(i);
+    }
+}
+
+fn tracker_is_blacklisted(tag: &str, blacklist: &[String]) -> bool {
+    blacklist.iter().any(|b| b.trim().eq_ignore_ascii_case(tag.trim()))
+}
+
+/// With `hidden_only` enabled, only tasks that have at least one blacklisted tracker match.
+fn hidden_tracker_filter_matches(t: &Task, blacklist: &[String], hidden_only: bool) -> bool {
+    !hidden_only
+        || task_tracker_tags(t)
+            .iter()
+            .any(|tag| tracker_is_blacklisted(tag, blacklist))
+}
+
+/// Applies the selected tracker dropdown mode to one task.
+fn tracker_choice_matches(t: &Task, choice: &TrackerChoice, blacklist: &[String]) -> bool {
+    match choice {
+        TrackerChoice::All => true,
+        TrackerChoice::Hidden => hidden_tracker_filter_matches(t, blacklist, true),
+        TrackerChoice::Allowed => task_tracker_tags(t)
+            .iter()
+            .any(|tag| !tracker_is_blacklisted(tag, blacklist)),
+        TrackerChoice::Tag(tag) => tracker_filter_matches(t, Some(tag)),
+    }
+}
+
+/// IDs of selected tasks eligible for a batch action (others are skipped, not blocking).
+fn eligible_ids(tasks: &[&Task], pred: impl Fn(&Task) -> bool) -> Vec<String> {
+    tasks
+        .iter()
+        .filter(|t| pred(t))
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+/// Search matches the task title, destination, tracker tag or tracker URL.
+fn task_matches_search(t: &Task, q: &str) -> bool {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if t.title.to_lowercase().contains(&q) || t.dest.to_lowercase().contains(&q) {
+        return true;
+    }
+    t.trackers.iter().any(|tr| {
+        tr.url.to_lowercase().contains(&q)
+            || tracker_display_name(&tr.url).to_lowercase().contains(&q)
+    })
+}
+
+/// Sort direction toggle + sort field dropdown, right-aligned in the filter row.
+fn task_sort_controls(ui: &mut Ui, p: &Pal, sort: &mut TaskSort, desc: &mut bool) {
+    let arrow = if *desc { "↓" } else { "↑" };
+    if button(ui, p, arrow, Variant::Ghost, true, false)
+        .on_hover_text(if *desc {
+            tr!("Csökkenő sorrend – kattints a növekvőhöz", "Descending – click for ascending")
+        } else {
+            tr!("Növekvő sorrend – kattints a csökkenőhöz", "Ascending – click for descending")
+        })
+        .clicked()
+    {
+        *desc = !*desc;
+    }
+    let mut sort_sel = *sort;
+    ui.scope(|ui| {
+        // Match the 34 px height of the custom buttons and labels.
+        ui.spacing_mut().interact_size.y = 34.0;
+        ui.spacing_mut().button_padding = vec2(12.0, 8.0);
+        ui.style_mut().text_styles.insert(egui::TextStyle::Button, bold(13.5));
+        egui::ComboBox::from_id_source("task_sort")
+            .selected_text(sort_sel.label())
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for s in TaskSort::ALL {
+                    ui.selectable_value(&mut sort_sel, s, s.label());
+                }
+            });
+    });
+    if sort_sel != *sort {
+        *sort = sort_sel;
+        *desc = sort_sel.default_desc();
+    }
+    flat_label(
+        ui,
+        tr!("Rendezés:", "Sort:"),
+        FontId::new(13.0, FontFamily::Proportional),
+        p.muted_fg,
+    );
 }
 
 fn status_hu(s: &str) -> &str {
@@ -3560,19 +3919,69 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         p.muted_fg,
     );
 
-    // Bottom line: added date on the left, torrent stats on the right
-    let added_txt = trf!("Hozzáadva: {}", "Added: {}", fmt_ts(t.create_time));
+    // Bottom line: tracker tag chip + added date on the left, colored stats on the right
     let y4 = y3 + 20.0;
-    let ag = ellipsized(ui, &added_txt, FontId::new(12.0, FontFamily::Proportional), p.muted_fg, right_x - left_x);
-    let added_w = ag.size().x;
-    ui.painter().galley(pos2(left_x, y4), ag, p.muted_fg);
-    let stats_txt = task_stats_summary(t);
-    if !stats_txt.is_empty() {
-        let max_w = (right_x - left_x - added_w - 18.0).max(0.0);
-        if max_w > 60.0 {
-            let st = ellipsized(ui, &stats_txt, FontId::new(12.0, FontFamily::Proportional), p.muted_fg, max_w);
-            let st_w = st.size().x;
-            ui.painter().galley(pos2(right_x - st_w, y4), st, p.muted_fg);
+    let tags = task_tracker_tags(t);
+    let tag_label = if let Some(first) = tags.first() {
+        if tags.len() > 1 {
+            format!("{} +{}", first, tags.len() - 1)
+        } else {
+            first.clone()
+        }
+    } else {
+        String::new()
+    };
+    let mut left_end = left_x;
+    if !tag_label.is_empty() {
+        let tg = ellipsized(ui, &tag_label, bold(11.0), p.fg, 110.0);
+        let chip_w = (tg.size().x + 14.0).min(120.0);
+        let chip_rect = Rect::from_min_size(pos2(left_x, y4 - 2.0), vec2(chip_w, 18.0));
+        ui.painter().rect(chip_rect, Rounding::same(5.0), p.accent, Stroke::new(1.0_f32, p.border));
+        ui.painter().galley(
+            pos2(chip_rect.left() + 7.0, chip_rect.center().y - tg.size().y / 2.0),
+            tg,
+            p.fg,
+        );
+        left_end = left_x + chip_w + 8.0;
+    }
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let parts = task_stat_parts(t);
+    let sep = " · ";
+    let reserve_added = 150.0;
+    let stats_gap = if parts.is_empty() { 0.0 } else { 14.0 };
+    let max_stats_w = (right_x - left_end - reserve_added - stats_gap).max(0.0);
+    let mut gals: Vec<(std::sync::Arc<egui::Galley>, Color32)> = Vec::new();
+    let mut total_w = 0.0;
+    for (kind, text) in &parts {
+        let col = stat_color(p, *kind);
+        let g = ellipsized(ui, text, font.clone(), col, 1000.0);
+        let sep_w = if gals.is_empty() {
+            0.0
+        } else {
+            ellipsized(ui, sep, font.clone(), p.muted_fg, 50.0).size().x
+        };
+        if total_w + g.size().x + sep_w > max_stats_w && !gals.is_empty() {
+            break;
+        }
+        total_w += g.size().x + sep_w;
+        gals.push((g, col));
+    }
+    let added_max = (right_x - total_w - stats_gap - left_end).max(40.0);
+    let added_txt = trf!("Hozzáadva: {}", "Added: {}", fmt_ts(t.create_time));
+    let ag = ellipsized(ui, &added_txt, font.clone(), p.muted_fg, added_max);
+    ui.painter().galley(pos2(left_end, y4), ag, p.muted_fg);
+    if !gals.is_empty() {
+        let stats_x = right_x - total_w;
+        let mut sx = stats_x;
+        for (i, (g, col)) in gals.iter().enumerate() {
+            if i > 0 {
+                let sg = ellipsized(ui, sep, font.clone(), p.muted_fg, 50.0);
+                let w = sg.size().x;
+                ui.painter().galley(pos2(sx, y4), sg, p.muted_fg);
+                sx += w;
+            }
+            ui.painter().galley(pos2(sx, y4), g.clone(), *col);
+            sx += g.size().x;
         }
     }
 
@@ -3860,19 +4269,36 @@ fn task_trackers_section(ui: &mut Ui, p: &Pal, t: &Task) {
                         ui.horizontal(|ui| {
                             let info_w = 170.0;
                             let gap = ui.spacing().item_spacing.x;
-                            let url_w = (ui.available_width() - info_w - gap).max(120.0);
+                            let tag = tracker_display_name(&k.url);
+                            let tag_w = 110.0;
+                            let (tr_rect, tr_resp) =
+                                ui.allocate_exact_size(vec2(tag_w, 22.0), Sense::hover());
+                            let tg = ellipsized(ui, &tag, bold(12.0), p.fg, tag_w - 14.0);
+                            ui.painter().rect(
+                                tr_rect,
+                                Rounding::same(5.0),
+                                p.accent,
+                                Stroke::new(1.0_f32, p.border),
+                            );
+                            ui.painter().galley(
+                                pos2(tr_rect.left() + 7.0, tr_rect.center().y - tg.size().y / 2.0),
+                                tg,
+                                p.fg,
+                            );
+                            let _ = tr_resp.on_hover_text(&k.url);
+                            let url_w = (ui.available_width() - info_w - gap).max(80.0);
                             let g = ellipsized(
                                 ui,
                                 &k.url,
-                                FontId::new(13.0, FontFamily::Proportional),
-                                p.fg,
+                                FontId::new(12.5, FontFamily::Proportional),
+                                p.muted_fg,
                                 url_w,
                             );
                             let (r, resp) = ui.allocate_exact_size(vec2(url_w, 22.0), Sense::hover());
                             ui.painter().galley(
                                 pos2(r.left(), r.center().y - g.size().y / 2.0),
                                 g,
-                                p.fg,
+                                p.muted_fg,
                             );
                             let _ = resp.on_hover_text(&k.url);
                             let ok = tracker_status_ok(&k.status);
@@ -3943,8 +4369,15 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
         task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
     }
     if t.kind == "bt" {
-        task_detail_row(ui, p, tr!("Népszerűség", "Popularity"), &fmt_ratio(t.popularity));
-        task_detail_row(ui, p, tr!("Arány", "Ratio"), &fmt_ratio(t.ratio));
+        if t.popularity > 0.0 {
+            task_detail_row(ui, p, tr!("Népszerűség", "Popularity"), &fmt_ratio(t.popularity));
+        }
+        let ratio_txt = if t.ratio > 1.0 {
+            format!("{} (>1)", fmt_ratio(t.ratio))
+        } else {
+            fmt_ratio(t.ratio)
+        };
+        task_detail_row(ui, p, tr!("Arány", "Ratio"), &ratio_txt);
     }
     if !task_is_done_status(&t.status) {
         task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
@@ -4005,6 +4438,14 @@ enum TaskFilter {
     All,
     Done,
     Unfinished,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum TrackerChoice {
+    All,
+    Hidden,
+    Allowed,
+    Tag(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4260,11 +4701,15 @@ struct App {
     qb_pass: String,
     task_source: TaskSource,
     task_filter: TaskFilter,
+    tracker_choice: TrackerChoice,
+    ratio_over_one: bool,
     task_sort: TaskSort,
     task_sort_desc: bool,
     dark: bool,
     show_settings: bool,
     remember: bool,
+    /// Editable tracker blacklist (checkbox list in Settings, applied on Save)
+    tracker_blacklist_edit: Vec<String>,
     search: String,
 
     logged_in: bool,
@@ -4339,6 +4784,7 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &Pal::new(cfg.dark), cfg.dark);
         let tray = tray::Tray::new(&cc.egui_ctx);
+        single_instance::start_show_listener(cc.egui_ctx.clone());
 
         let mut metrics = Metrics::default();
         metrics.load_history();
@@ -4371,12 +4817,15 @@ impl App {
             qb_pass: String::new(),
             task_source: initial_task_source,
             task_filter: TaskFilter::All,
+            tracker_choice: TrackerChoice::All,
+            ratio_over_one: false,
             task_sort: TaskSort::Added,
             task_sort_desc: true,
             ssh_port: cfg.ssh_port.clone(),
             dark: cfg.dark,
             show_settings: false,
             remember: cfg_remember,
+            tracker_blacklist_edit: cfg.tracker_blacklist.clone(),
             search: String::new(),
             cfg,
             pass: String::new(),
@@ -4984,6 +5433,12 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
+        if single_instance::take_show_request() {
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
 
         // Closing the window with the tray icon present hides it to the tray instead of exiting.
         // The tray menu's Quit item sets `quitting` and lets the close go through.
@@ -5376,6 +5831,78 @@ impl App {
                         "The password is stored in the Windows Credential Manager (not in config.json)."
                     ),
                 ));
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(tr!(
+                        "Trackerek a Mutatás listájában",
+                        "Trackers in the Show dropdown"
+                    ))
+                    .font(bold(15.0))
+                    .color(p.fg),
+                );
+                ui.label(muted(
+                    p,
+                    tr!(
+                        "Pipáld be azokat a trackereket, amelyek megjelenjenek a Mutatás tracker listájában; a kipipálatlanok elrejtődnek. A sorokon és a keresőben továbbra is látszanak.",
+                        "Tick the trackers that should appear in the Show tracker dropdown; unticked ones are hidden. They still show on task rows and remain searchable."
+                    ),
+                ));
+                let mut all_tags: Vec<String> = Vec::new();
+                for t in &self.tasks {
+                    for tag in task_tracker_tags(t) {
+                        if !all_tags.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
+                            all_tags.push(tag);
+                        }
+                    }
+                }
+                for tag in &self.tracker_blacklist_edit {
+                    let tag = tag.trim();
+                    if !tag.is_empty() && !all_tags.iter().any(|x| x.eq_ignore_ascii_case(tag)) {
+                        all_tags.push(tag.to_string());
+                    }
+                }
+                all_tags.sort_by_key(|s| s.to_lowercase());
+                if all_tags.is_empty() {
+                    ui.label(muted(
+                        p,
+                        tr!(
+                            "Jelenleg nincs ismert tracker (a lista a betöltött feladatokból épül fel).",
+                            "No trackers known yet (the list is built from loaded tasks)."
+                        ),
+                    ));
+                } else {
+                    ui.label(muted(
+                        p,
+                        trf!("{} tracker", "{} trackers", all_tags.len()),
+                    ));
+                    ui.scope(|ui| {
+                        // egui draws scroll handles with the widget inactive fill, which equals
+                        // the card background in this theme; use the border color so the
+                        // always-visible handle can actually be seen.
+                        ui.visuals_mut().widgets.inactive.bg_fill = p.border;
+                        egui::ScrollArea::vertical()
+                            .id_source("tracker_blacklist_list")
+                            .max_height(170.0)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .show(ui, |ui| {
+                                for tag in &all_tags {
+                                    let mut visible =
+                                        !tracker_is_blacklisted(tag, &self.tracker_blacklist_edit);
+                                    if ui.checkbox(&mut visible, tag).changed() {
+                                        set_tracker_hidden(
+                                            &mut self.tracker_blacklist_edit,
+                                            tag,
+                                            !visible,
+                                        );
+                                    }
+                                }
+                            });
+                    });
+                }
                 ui.add_space(6.0);
                 if let Some(e) = &example {
                     ui.label(muted(p, trf!("Így nyílik meg az első feladat mappája: {}", "This is how the first task's folder will open: {}", e)));
@@ -5423,6 +5950,21 @@ impl App {
             self.cfg.qb_use = self.qb_use;
             self.cfg.qb_url = self.qb_url.trim().trim_end_matches('/').to_string();
             self.cfg.qb_user = self.qb_user.trim().to_string();
+            self.cfg.tracker_blacklist = normalize_tracker_blacklist(&self.tracker_blacklist_edit);
+            self.tracker_blacklist_edit = self.cfg.tracker_blacklist.clone();
+            match &self.tracker_choice {
+                TrackerChoice::Tag(tag)
+                    if tracker_is_blacklisted(tag, &self.cfg.tracker_blacklist) =>
+                {
+                    self.tracker_choice = TrackerChoice::All;
+                }
+                TrackerChoice::Hidden | TrackerChoice::Allowed
+                    if self.cfg.tracker_blacklist.is_empty() =>
+                {
+                    self.tracker_choice = TrackerChoice::All;
+                }
+                _ => {}
+            }
             let qk = self.qb_secret_key();
             if !self.cfg.qb_url.is_empty() && !self.cfg.qb_user.is_empty() {
                 if self.qb_pass.is_empty() {
@@ -5475,16 +6017,8 @@ impl App {
             return;
         }
         let count = selected_tasks.len();
-        let pause_ids: Vec<String> = selected_tasks
-            .iter()
-            .filter(|t| can_pause(&t.status))
-            .map(|t| t.id.clone())
-            .collect();
-        let resume_ids: Vec<String> = selected_tasks
-            .iter()
-            .filter(|t| can_resume(&t.status) || can_seed(t))
-            .map(|t| t.id.clone())
-            .collect();
+        let pause_ids = eligible_ids(&selected_tasks, |t| can_pause(&t.status));
+        let resume_ids = eligible_ids(&selected_tasks, |t| can_resume(&t.status) || can_seed(t));
         let ids: Vec<String> = selected_tasks.iter().map(|t| t.id.clone()).collect();
         let file_ids: Vec<String> = selected_tasks
             .iter()
@@ -5522,8 +6056,8 @@ impl App {
                     {
                         do_pause = true;
                     }
-                    if button(ui, p, tr!("Folytatás / seedelés", "Resume / seed"), Variant::Outline, !resume_ids.is_empty(), false)
-                        .on_hover_text(tr!("A kijelölt szüneteltetett feladatok folytatása, illetve kész torrentek seedelése", "Resume the selected paused tasks, or start seeding finished torrents"))
+                    if button(ui, p, tr!("Folytatás / feltöltés", "Resume / seed"), Variant::Outline, !resume_ids.is_empty(), false)
+                        .on_hover_text(tr!("A kijelölt szüneteltetett feladatok folytatása, illetve a kész torrentek feltöltése (seedelése); a nem alkalmas feladatok kimaradnak", "Resume the selected paused tasks, or start seeding finished torrents; ineligible tasks are skipped"))
                         .clicked()
                     {
                         do_resume = true;
@@ -5600,6 +6134,8 @@ impl App {
                         self.task_source = src;
                         self.tasks.clear();
                         self.selected.clear();
+                        self.tracker_choice = TrackerChoice::All;
+                        self.ratio_over_one = false;
                         self.auto_seed_attempted.clear();
                         self.expanded.clear();
                         self.exp_tasks.clear();
@@ -5878,25 +6414,44 @@ impl App {
         let tasks = self.tasks.clone();
         let q = self.search.trim().to_lowercase();
         let active_filter = self.task_filter;
+        let blacklist = self.cfg.tracker_blacklist.clone();
+        let mut tracker_tags: Vec<String> = Vec::new();
+        for t in &tasks {
+            for tag in task_tracker_tags(t) {
+                if tracker_is_blacklisted(&tag, &blacklist) {
+                    continue;
+                }
+                if !tracker_tags.contains(&tag) {
+                    tracker_tags.push(tag);
+                }
+            }
+        }
+        tracker_tags.sort_by_key(|s| s.to_lowercase());
+        // Keep a selected tag filter even if this frame has no matching tag (e.g. a
+        // transient tracker-list refresh failure); the user can switch back to All.
+        let active_tracker_choice = self.tracker_choice.clone();
+        let active_ratio_one = self.ratio_over_one;
+        let has_bt = tasks.iter().any(|t| t.kind == "bt");
         let mut shown: Vec<Task> = tasks
             .iter()
             .filter(|t| {
-                let text_ok = q.is_empty()
-                    || t.title.to_lowercase().contains(&q)
-                    || t.dest.to_lowercase().contains(&q);
+                let text_ok = task_matches_search(t, &q);
                 let done = task_is_done_status(&t.status);
                 let filter_ok = match active_filter {
                     TaskFilter::All => true,
                     TaskFilter::Done => done,
                     TaskFilter::Unfinished => !done,
                 };
-                text_ok && filter_ok
+                text_ok
+                    && filter_ok
+                    && tracker_choice_matches(t, &active_tracker_choice, &blacklist)
+                    && ratio_filter_matches(t, active_ratio_one)
             })
             .cloned()
             .collect();
         sort_tasks(&mut shown, self.task_sort, self.task_sort_desc);
         let any_active = tasks.iter().any(|t| can_pause(&t.status));
-        let any_paused = tasks.iter().any(|t| can_resume(&t.status));
+        let any_paused = tasks.iter().any(|t| can_resume(&t.status) || can_seed(t));
         let mut pause_all = false;
         let mut resume_all = false;
         let mut refresh = false;
@@ -5908,6 +6463,7 @@ impl App {
         let mut toggle_select_all = false;
         let mut select_preset: Option<Vec<String>> = None;
         let mut new_filter: Option<TaskFilter> = None;
+        let mut toggle_ratio_one = false;
         let all_selected = !shown.is_empty() && shown.iter().all(|t| self.selected.contains(&t.id));
         let any_finished = shown.iter().any(|t| task_is_done_status(&t.status));
         let any_unfinished = shown.iter().any(|t| !task_is_done_status(&t.status));
@@ -5931,7 +6487,7 @@ impl App {
                         if button(ui, p, tr!("Frissítés", "Refresh"), Variant::Ghost, true, false).on_hover_text(tr!("A letöltéslista azonnali frissítése (egyébként aktív ablaknál 3 mp-enként automatikus)", "Refresh the download list now (otherwise automatic every 3 s while the window is active)")).clicked() {
                             refresh = true;
                         }
-                        if button(ui, p, tr!("Összes folytatása", "Resume all"), Variant::Ghost, any_paused, false).on_hover_text(tr!("Az összes szüneteltetett letöltés folytatása", "Resume all paused downloads")).clicked() {
+                        if button(ui, p, tr!("Összes folytatása", "Resume all"), Variant::Ghost, any_paused, false).on_hover_text(tr!("Az összes szüneteltetett letöltés folytatása és a kész torrentek feltöltése (seedelése)", "Resume all paused downloads and start seeding finished torrents")).clicked() {
                             resume_all = true;
                         }
                         if button(ui, p, tr!("Összes szüneteltetése", "Pause all"), Variant::Ghost, any_active, false).on_hover_text(tr!("Az összes aktív letöltés szüneteltetése", "Pause all active downloads")).clicked() {
@@ -5962,6 +6518,11 @@ impl App {
             if !tasks.is_empty() {
                 Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    // Single-line filter row needs ~740 px (plus ~130 px for the
+                    // Ratio > 1 toggle and wider tracker dropdown); below that sort
+                    // moves to a second row.
+                    let need_wide = if has_bt { 870.0 } else { 740.0 };
+                    let narrow = ui.available_width() < need_wide;
                     ui.horizontal(|ui| {
                         flat_label(
                             ui,
@@ -5979,45 +6540,101 @@ impl App {
                                 new_filter = Some(f);
                             }
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let arrow = if self.task_sort_desc { "↓" } else { "↑" };
-                            if button(ui, p, arrow, Variant::Ghost, true, false)
-                                .on_hover_text(if self.task_sort_desc {
-                                    tr!("Csökkenő sorrend – kattints a növekvőhöz", "Descending – click for ascending")
-                                } else {
-                                    tr!("Növekvő sorrend – kattints a csökkenőhöz", "Ascending – click for descending")
-                                })
+                        if has_bt {
+                            let v = if self.ratio_over_one { Variant::Primary } else { Variant::Ghost };
+                            if button(ui, p, tr!("Arány > 1", "Ratio > 1"), v, true, false)
+                                .on_hover_text(tr!(
+                                    "Csak az 1 feletti arányú (feltöltés/töltés) torrentek mutatása",
+                                    "Show only torrents with a ratio above 1"
+                                ))
                                 .clicked()
                             {
-                                self.task_sort_desc = !self.task_sort_desc;
+                                toggle_ratio_one = true;
                             }
-                            let mut sort_sel = self.task_sort;
+                        }
+                        if !tracker_tags.is_empty()
+                            || !blacklist.is_empty()
+                            || self.tracker_choice != TrackerChoice::All
+                        {
+                            let current = self.tracker_choice.clone();
+                            let selected_text = match &current {
+                                TrackerChoice::All => tr!("Trackerek", "Trackers").to_string(),
+                                TrackerChoice::Hidden => {
+                                    tr!("Csak rejtett", "Hidden only").to_string()
+                                }
+                                TrackerChoice::Allowed => {
+                                    tr!("Csak engedélyezett", "Allowed only").to_string()
+                                }
+                                TrackerChoice::Tag(tag) => tag.clone(),
+                            };
+                            let mut choice = current.clone();
                             ui.scope(|ui| {
-                                // Match the 34 px height of the custom buttons and labels.
                                 ui.spacing_mut().interact_size.y = 34.0;
-                                ui.spacing_mut().button_padding = vec2(12.0, 8.0);
-                                ui.style_mut().text_styles.insert(egui::TextStyle::Button, bold(13.5));
-                                egui::ComboBox::from_id_source("task_sort")
-                                    .selected_text(sort_sel.label())
-                                    .width(150.0)
+                                ui.spacing_mut().button_padding = vec2(10.0, 8.0);
+                                ui.style_mut().text_styles.insert(egui::TextStyle::Button, bold(13.0));
+                                let combo = egui::ComboBox::from_id_source("tracker_filter")
+                                    .selected_text(selected_text)
+                                    .width(180.0)
                                     .show_ui(ui, |ui| {
-                                        for sort in TaskSort::ALL {
-                                            ui.selectable_value(&mut sort_sel, sort, sort.label());
+                                        ui.selectable_value(
+                                            &mut choice,
+                                            TrackerChoice::All,
+                                            tr!("Minden tracker", "All trackers"),
+                                        );
+                                        if !blacklist.is_empty() {
+                                            ui.selectable_value(
+                                                &mut choice,
+                                                TrackerChoice::Hidden,
+                                                tr!("Csak rejtett trackerek", "Hidden trackers only"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut choice,
+                                                TrackerChoice::Allowed,
+                                                tr!("Csak engedélyezett trackerek", "Allowed trackers only"),
+                                            );
+                                        }
+                                        for tag in &tracker_tags {
+                                            ui.selectable_value(
+                                                &mut choice,
+                                                TrackerChoice::Tag(tag.clone()),
+                                                tag,
+                                            );
                                         }
                                     });
+                                let _ = combo.response.on_hover_text(tr!(
+                                    "Csak rejtett: legalább egy rejtett trackerrel rendelkező feladatok. Csak engedélyezett: legalább egy engedélyezett trackerrel rendelkező feladatok (tracker nélküli letöltések nem jelennek meg).",
+                                    "Hidden only: tasks with at least one hidden tracker. Allowed only: tasks with at least one enabled tracker (downloads without trackers are not listed)."
+                                ));
                             });
-                            if sort_sel != self.task_sort {
-                                self.task_sort = sort_sel;
-                                self.task_sort_desc = sort_sel.default_desc();
+                            if choice != current {
+                                self.tracker_choice = choice;
+                                self.selected.clear();
                             }
-                            flat_label(
-                                ui,
-                                tr!("Rendezés:", "Sort:"),
-                                FontId::new(13.0, FontFamily::Proportional),
-                                p.muted_fg,
-                            );
-                        });
+                        }
+                        if !narrow {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                task_sort_controls(
+                                    ui,
+                                    p,
+                                    &mut self.task_sort,
+                                    &mut self.task_sort_desc,
+                                );
+                            });
+                        }
                     });
+                    if narrow {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                task_sort_controls(
+                                    ui,
+                                    p,
+                                    &mut self.task_sort,
+                                    &mut self.task_sort_desc,
+                                );
+                            });
+                        });
+                    }
                 });
                 let r = ui.available_rect_before_wrap();
                 ui.painter()
@@ -6049,7 +6666,9 @@ impl App {
                             FontId::new(13.0, FontFamily::Proportional),
                             p.muted_fg,
                         );
-                        let preset_variant = |active: bool| if active { Variant::Primary } else { Variant::Ghost };
+                        // Outline (not Primary) so the active selection preset is visually
+                        // distinct from the active status filter above.
+                        let preset_variant = |active: bool| if active { Variant::Outline } else { Variant::Ghost };
                         if button(ui, p, tr!("Kész", "Finished"), preset_variant(finished_active), any_finished, false)
                             .on_hover_text(if finished_active {
                                 tr!("A kijelölés törlése (kattints újra)", "Clear the selection (click again)")
@@ -6102,7 +6721,7 @@ impl App {
                         ui.label(muted(p, tr!("A kiválasztott szűrőnek egyetlen letöltés sem felel meg.", "No download matches the selected filter.")));
                     } else {
                         ui.label(RichText::new(tr!("Nincs találat", "No results")).font(bold(14.0)).color(p.fg));
-                        ui.label(muted(p, tr!("Egy letöltés neve sem tartalmazza a keresett szöveget.", "No download name contains the search text.")));
+                        ui.label(muted(p, tr!("Egy letöltés neve, célmappája vagy trackere sem tartalmazza a keresett szöveget.", "No download name, destination or tracker contains the search text.")));
                     }
                 });
                 ui.add_space(28.0);
@@ -6220,8 +6839,11 @@ impl App {
             let _ = self.tx.send(Cmd::Pause(ids));
         }
         if resume_all {
-            let ids: Vec<String> = tasks.iter().filter(|t| can_resume(&t.status)).map(|t| t.id.clone()).collect();
-            let _ = self.tx.send(Cmd::Resume(ids));
+            let refs: Vec<&Task> = tasks.iter().collect();
+            let ids = eligible_ids(&refs, |t| can_resume(&t.status) || can_seed(t));
+            if !ids.is_empty() {
+                let _ = self.tx.send(Cmd::Resume(ids));
+            }
         }
         if let Some(ids) = select_preset {
             toggle_selection_preset(&mut self.selected, &ids);
@@ -6231,6 +6853,10 @@ impl App {
                 self.task_filter = f;
                 self.selected.clear();
             }
+        }
+        if toggle_ratio_one {
+            self.ratio_over_one = !self.ratio_over_one;
+            self.selected.clear();
         }
         if toggle_select_all {
             if all_selected {
@@ -8101,6 +8727,9 @@ fn main() -> Result<(), eframe::Error> {
     let _single_instance = match single_instance::Guard::acquire() {
         Some(guard) => guard,
         None => {
+            // Wake the running instance (so it clears its hidden-to-tray flag and
+            // repaints) and restore the native window as an immediate fallback.
+            single_instance::signal_show();
             single_instance::focus_existing();
             return Ok(());
         }
@@ -8832,9 +9461,191 @@ mod tests {
         let done = task_progress_summary(&t, true);
         assert_eq!(done, "4.0 GB");
         assert!(!done.contains("hátra") && !done.contains("left"));
-        assert!(task_stats_summary(&t).contains("0.42"));
-        assert!(task_stats_summary(&t).contains("0.80"));
-        assert!(task_stats_summary(&t).contains("512.0 MB"));
+        let stats: String = task_stat_parts(&t).into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(" · ");
+        assert!(stats.contains("0.42"));
+        assert!(stats.contains("0.80"));
+        assert!(stats.contains("512.0 MB"));
+        // Uploaded is paired with the downloaded size on the collapsed row.
+        assert!(stats.contains("1.2 GB"), "downloaded size missing: {}", stats);
+        assert!(stats.contains("Feltöltve:") || stats.contains("Uploaded:"), "uploaded label missing: {}", stats);
+        let mut fresh = t.clone();
+        fresh.popularity = 0.0;
+        assert!(task_stat_parts(&fresh).iter().all(|(k, _)| *k != TaskStatKind::Popularity));
+        assert!(!stats.contains("(>1)"));
+        let mut good = t.clone();
+        good.ratio = 1.5;
+        let good_stats: String = task_stat_parts(&good).into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(" · ");
+        assert!(good_stats.contains("1.50 (>1)"), "ratio indicator missing: {}", good_stats);
+        assert!(ratio_filter_matches(&t, false));
+        assert!(!ratio_filter_matches(&t, true));
+        assert!(ratio_filter_matches(&good, true));
+    }
+
+    #[test]
+    fn tracker_blacklist_and_search_match_trackers() {
+        assert_eq!(
+            normalize_tracker_blacklist(&[
+                " Estone ".into(),
+                "opentor".into(),
+                "estone".into(),
+                "".into(),
+                "Ncore".into()
+            ]),
+            vec!["Estone".to_string(), "opentor".to_string(), "Ncore".to_string()]
+        );
+        let mut bl: Vec<String> = Vec::new();
+        set_tracker_hidden(&mut bl, "Estone", true);
+        set_tracker_hidden(&mut bl, "estone", true);
+        assert_eq!(bl, vec!["Estone".to_string()]);
+        assert!(tracker_is_blacklisted("Estone", &bl));
+        assert!(tracker_is_blacklisted("ESTONE", &bl));
+        assert!(!tracker_is_blacklisted("Opentor", &bl));
+        set_tracker_hidden(&mut bl, "ESTONE", false);
+        assert!(bl.is_empty());
+        assert!(!tracker_is_blacklisted("Estone", &bl));
+        let mut t = Task {
+            id: "s".into(),
+            title: "Film.2024.1080p".into(),
+            status: "finished".into(),
+            size: 0,
+            downloaded: 0,
+            speed_down: 0,
+            speed_up: 0,
+            dest: "video".into(),
+            kind: "bt".into(),
+            uri: String::new(),
+            username: String::new(),
+            create_time: 0,
+            completed_time: 0,
+            eta: -1,
+            uploaded: 0,
+            ratio: 0.0,
+            popularity: 0.0,
+            files: vec![],
+            trackers: vec![TaskTracker {
+                url: "http://tracker.estone.hu:2710/announce".into(),
+                status: "ok".into(),
+                seeds: 0,
+                peers: 0,
+            }],
+            error_detail: String::new(),
+        };
+        assert!(task_matches_search(&t, "estone"));
+        assert!(task_matches_search(&t, "ESTONE"));
+        assert!(task_matches_search(&t, "film"));
+        assert!(task_matches_search(&t, "video"));
+        assert!(!task_matches_search(&t, "huntorrent"));
+        t.trackers.clear();
+        assert!(!task_matches_search(&t, "estone"));
+    }
+
+    #[test]
+    fn mixed_selection_batch_targets_and_hidden_only_filter() {
+        let mk = |id: &str, status: &str, tracker: &str| Task {
+            id: id.into(),
+            title: id.into(),
+            status: status.into(),
+            size: 0,
+            downloaded: 0,
+            speed_down: 0,
+            speed_up: 0,
+            dest: String::new(),
+            kind: "bt".into(),
+            uri: String::new(),
+            username: String::new(),
+            create_time: 0,
+            completed_time: 0,
+            eta: -1,
+            uploaded: 0,
+            ratio: 0.0,
+            popularity: 0.0,
+            files: vec![],
+            trackers: if tracker.is_empty() {
+                vec![]
+            } else {
+                vec![TaskTracker { url: tracker.into(), status: "ok".into(), seeds: 0, peers: 0 }]
+            },
+            error_detail: String::new(),
+        };
+        let tasks = vec![
+            mk("seeding", "seeding", "http://tracker.estone.hu/announce"),
+            mk("finished", "finished", "http://tracker.opentor.org/announce"),
+            mk("paused", "paused", ""),
+            mk("downloading", "downloading", ""),
+            mk("error", "error", ""),
+        ];
+        let selected: Vec<&Task> = tasks.iter().collect();
+        let pause = eligible_ids(&selected, |t| can_pause(&t.status));
+        assert_eq!(pause, vec!["seeding".to_string(), "downloading".to_string()]);
+        let resume = eligible_ids(&selected, |t| can_resume(&t.status) || can_seed(t));
+        assert_eq!(resume, vec!["finished".to_string(), "paused".to_string()]);
+        let blacklist = vec!["estone".to_string()];
+        assert!(hidden_tracker_filter_matches(&tasks[0], &blacklist, true));
+        assert!(hidden_tracker_filter_matches(&tasks[1], &blacklist, false));
+        assert!(!hidden_tracker_filter_matches(&tasks[1], &blacklist, true));
+        assert!(!hidden_tracker_filter_matches(&tasks[2], &blacklist, true));
+        assert!(tracker_choice_matches(&tasks[0], &TrackerChoice::All, &blacklist));
+        assert!(tracker_choice_matches(&tasks[0], &TrackerChoice::Hidden, &blacklist));
+        assert!(!tracker_choice_matches(&tasks[0], &TrackerChoice::Allowed, &blacklist));
+        assert!(!tracker_choice_matches(&tasks[1], &TrackerChoice::Hidden, &blacklist));
+        assert!(tracker_choice_matches(&tasks[1], &TrackerChoice::Allowed, &blacklist));
+        assert!(!tracker_choice_matches(&tasks[2], &TrackerChoice::Allowed, &blacklist));
+        // A task with both a hidden and an allowed tracker matches both modes.
+        let mut mixed = mk("mixed", "seeding", "http://tracker.estone.hu/announce");
+        mixed.trackers.push(TaskTracker {
+            url: "http://tracker.opentor.org/announce".into(),
+            status: "ok".into(),
+            seeds: 0,
+            peers: 0,
+        });
+        assert!(tracker_choice_matches(&mixed, &TrackerChoice::Hidden, &blacklist));
+        assert!(tracker_choice_matches(&mixed, &TrackerChoice::Allowed, &blacklist));
+        assert!(tracker_choice_matches(&mixed, &TrackerChoice::Tag("Opentor".into()), &blacklist));
+        assert!(tracker_choice_matches(&mixed, &TrackerChoice::Tag("Estone".into()), &blacklist));
+    }
+
+    #[test]
+    fn tracker_display_name_and_filter() {
+        assert_eq!(tracker_display_name("http://tracker.huntorrent.net:8880/announce"), "HunTorrent");
+        assert_eq!(tracker_display_name("udp://tracker.opentrackr.org:1337"), "OpenTrackr");
+        assert_eq!(tracker_display_name("http://tracker.example.org:8080/announce"), "Example");
+        assert_eq!(tracker_display_name("udp://bt.example.co.uk:6969/announce"), "Example");
+        assert_eq!(tracker_display_name("udp://tracker.torrent.eu.org:451/announce"), "Torrent");
+        assert_eq!(tracker_display_name("http://tracker.example.pp.ua/announce"), "Example");
+        assert_eq!(tracker_display_name("https://192.0.2.10:443/announce"), "192.0.2.10");
+        assert_eq!(tracker_display_name(""), "");
+        let mut task = Task {
+            id: "t".into(),
+            title: "x".into(),
+            status: "finished".into(),
+            size: 0,
+            downloaded: 0,
+            speed_down: 0,
+            speed_up: 0,
+            dest: String::new(),
+            kind: "bt".into(),
+            uri: String::new(),
+            username: String::new(),
+            create_time: 0,
+            completed_time: 0,
+            eta: -1,
+            uploaded: 0,
+            ratio: 0.0,
+            popularity: 0.0,
+            files: vec![],
+            trackers: vec![
+                TaskTracker { url: "http://tracker.huntorrent.net:8880/announce".into(), status: "ok".into(), seeds: 0, peers: 0 },
+                TaskTracker { url: "http://tracker.huntorrent.net:8880/announce2".into(), status: "ok".into(), seeds: 0, peers: 0 },
+                TaskTracker { url: "udp://tracker.opentrackr.org:1337".into(), status: "ok".into(), seeds: 0, peers: 0 },
+            ],
+            error_detail: String::new(),
+        };
+        assert_eq!(task_tracker_tags(&task), vec!["HunTorrent".to_string(), "OpenTrackr".to_string()]);
+        assert!(tracker_filter_matches(&task, None));
+        assert!(tracker_filter_matches(&task, Some("HunTorrent")));
+        assert!(!tracker_filter_matches(&task, Some("Other")));
+        task.trackers.clear();
+        assert!(!tracker_filter_matches(&task, Some("HunTorrent")));
     }
 
     #[test]

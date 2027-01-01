@@ -24,6 +24,7 @@ desktop.ini
 
 # Helyi konfig és titkok (a program a %APPDATA%-ba ment, de biztos, ami biztos)
 config.json
+.opencode/artifacts/
 .env
 *.pem
 *.key
