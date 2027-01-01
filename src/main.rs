@@ -11,6 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use chrono::TimeZone;
 
+const JELLYFIN_SCRIPT: &str = include_str!("../assets/jellyfin/fix_series_metadata.py");
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
 // ───────────────────────── Language (Hungarian / English) ─────────────────────────
 
 /// Current UI language: `false` = Hungarian (default), `true` = English
@@ -54,14 +60,24 @@ struct Config {
     lang: String,
     /// Remember the password (Windows Credential Manager) and sign in automatically
     remember: bool,
-    /// Synology "device token": with 2-step sign-in it saves entering a code every time
-    did: String,
     /// SSH port for maintenance (empty: 22)
     ssh_port: String,
+    /// Last custom SSH command entered on the Maintenance tab
+    ssh_cmd: String,
+    /// NAS folder containing FILMEK/SOROZATOK and the installed metadata script
+    jellyfin_dir: String,
+    /// Optional Jellyfin metadata config path on the NAS (--jellyfin-config)
+    jellyfin_config: String,
     /// Fingerprint of the NAS's SSH key (saved on first connection, verified afterwards)
     ssh_fp: String,
     /// Last destination folder entered/selected for new downloads
     dest: String,
+    /// Use qBittorrent (Web API) for download management instead of Download Station
+    qb_use: bool,
+    /// qBittorrent WebUI URL, e.g. "http://192.0.2.10:8080"
+    qb_url: String,
+    /// qBittorrent WebUI username
+    qb_user: String,
 }
 
 fn config_dir() -> std::path::PathBuf {
@@ -117,6 +133,30 @@ fn save_config(cfg: &Config) {
     }
 }
 
+/// Moves a legacy 2FA device token from config.json into the Windows Credential Manager
+fn migrate_legacy_did(cfg: &Config, did_key: &str) {
+    let Ok(raw) = std::fs::read_to_string(config_path()) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if v.get("did").is_none() {
+        return;
+    }
+    if let Some(legacy) = v
+        .get("did")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if secret::load(did_key).is_none() {
+            secret::save(did_key, legacy);
+        }
+    }
+    save_config(cfg);
+}
+
 // ───────────────────────── Password storage ─────────────────────────
 // On Windows in the Credential Manager, not in config.json.
 
@@ -168,6 +208,34 @@ mod tray {
         use std::sync::mpsc::{channel, Receiver};
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+        /// Bring the main window back from the tray. Uses Win32 directly because the egui update
+        /// loop is not guaranteed to run while the viewport is hidden.
+        fn show_main_window() {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "user32")]
+            extern "system" {
+                fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+                fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+                fn SetForegroundWindow(hwnd: isize) -> i32;
+                fn BringWindowToTop(hwnd: isize) -> i32;
+                fn IsIconic(hwnd: isize) -> i32;
+            }
+            let title: Vec<u16> = std::ffi::OsStr::new("SynoDash")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                if hwnd != 0 {
+                    // SW_RESTORE if minimized, otherwise SW_SHOW
+                    let cmd = if IsIconic(hwnd) != 0 { 9 } else { 5 };
+                    ShowWindow(hwnd, cmd);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
 
         pub struct Tray {
             icon: TrayIcon,
@@ -230,6 +298,9 @@ mod tray {
                             ..
                         } = ev
                         {
+                            // The egui update loop can be paused while the window is hidden, so
+                            // restore the native window before waking the UI thread.
+                            show_main_window();
                             let _ = click_tx.send(Action::Show);
                             click_ctx.request_repaint();
                         }
@@ -240,11 +311,17 @@ mod tray {
                 let menu_ctx = ctx.clone();
                 std::thread::spawn(move || {
                     while let Ok(ev) = MenuEvent::receiver().recv() {
+                        // Quit must work even when the hidden viewport is not being updated.
+                        if ev.id.0.as_str() == "quit" {
+                            std::process::exit(0);
+                        }
                         let action = match ev.id.0.as_str() {
-                            "show" => Action::Show,
+                            "show" => {
+                                show_main_window();
+                                Action::Show
+                            }
                             "pause_all" => Action::PauseAll,
                             "resume_all" => Action::ResumeAll,
-                            "quit" => Action::Quit,
                             _ => Action::None,
                         };
                         if action != Action::None {
@@ -314,6 +391,15 @@ struct Creds {
     insecure: bool,
 }
 
+#[derive(Clone)]
+struct QbCreds {
+    enabled: bool,
+    url: String,
+    user: String,
+    pass: String,
+    insecure: bool,
+}
+
 #[derive(Clone, Debug)]
 struct FolderEntry {
     name: String,
@@ -356,6 +442,8 @@ struct Task {
     create_time: i64,
     /// Completion time (Unix seconds; 0 if not finished)
     completed_time: i64,
+    /// Estimated seconds left (qBittorrent "eta"; 8640000 or <= 0 means unknown)
+    eta: i64,
     /// Total uploaded bytes
     uploaded: u64,
     /// Files contained by the task (torrent contents)
@@ -563,6 +651,7 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
                 username: det["username"].as_str().unwrap_or("").to_string(),
                 create_time: num(&det["create_time"]).unwrap_or(0) as i64,
                 completed_time: num(&det["completed_time"]).unwrap_or(0) as i64,
+                eta: -1,
                 files,
                 trackers,
                 error_detail: t["status_extra"]["error_detail"].as_str().unwrap_or("").to_string(),
@@ -1182,8 +1271,357 @@ impl Session {
 
 // ───────────────────────── Background thread ─────────────────────────
 
+// ───────────────────────────── qBittorrent Web API ─────────────────────────────
+
+fn qb_savepath(dest: &str) -> Option<String> {
+    let d = dest.trim().replace('\\', "/");
+    if d.is_empty() {
+        return None;
+    }
+    if d == "/volume1" || d.starts_with("/volume1/") {
+        return Some(d.trim_end_matches('/').to_string());
+    }
+    let rel = d.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    Some(format!("/volume1/{}", rel.trim_end_matches('/')))
+}
+
+fn qb_dest_from_save_path(save_path: &str) -> String {
+    let s = save_path.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("/volume1/") {
+        rest.trim_matches('/').to_string()
+    } else if s == "/volume1" {
+        String::new()
+    } else {
+        s.trim_matches('/').to_string()
+    }
+}
+
+fn qb_status(state: &str) -> &'static str {
+    match state {
+        "downloading" | "forcedDL" | "metaDL" | "stalledDL" | "checkingDL" | "allocating" => "downloading",
+        "uploading" | "forcedUP" | "stalledUP" | "queuedUP" | "checkingUP" => "seeding",
+        "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => "paused",
+        "error" | "missingFiles" => "error",
+        _ => "waiting",
+    }
+}
+
+struct QbClient {
+    http: Client,
+    base: String,
+    user: String,
+    pass: String,
+    /// Session cookie pair, e.g. "QBT_SID_8080=..." (older versions use "SID=...")
+    cookie: String,
+}
+
+impl QbClient {
+    fn login(c: &QbCreds) -> Result<Self, String> {
+        let base = c.url.trim().trim_end_matches('/').to_string();
+        if base.is_empty() {
+            return Err(tr!("Add meg a qBittorrent WebUI URL-jét a beállításokban.", "Enter the qBittorrent WebUI URL in Settings.").into());
+        }
+        let http = build_http(c.insecure)?;
+        let mut q = QbClient {
+            http,
+            base,
+            user: c.user.trim().to_string(),
+            pass: c.pass.clone(),
+            cookie: String::new(),
+        };
+        q.relogin()?;
+        Ok(q)
+    }
+
+    fn relogin(&mut self) -> Result<(), String> {
+        self.cookie.clear();
+        let url = format!("{}/api/v2/auth/login", self.base);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Referer", format!("{}/", self.base))
+            .header("Origin", &self.base)
+            .form(&[("username", self.user.as_str()), ("password", self.pass.as_str())])
+            .send()
+            .map_err(|e| trf!("qBittorrent kapcsolódási hiba: {}", "qBittorrent connection error: {}", e))?;
+        let status = resp.status();
+        for val in resp.headers().get_all("set-cookie").iter() {
+            if let Ok(s) = val.to_str() {
+                if let Some(first) = s.split(';').next() {
+                    let pair = first.trim();
+                    if let Some((name, _)) = pair.split_once('=') {
+                        if name.contains("SID") {
+                            self.cookie = pair.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let body = resp.text().map_err(|e| e.to_string())?;
+        if !status.is_success() || body.trim() == "Fails." || self.cookie.is_empty() {
+            return Err(tr!(
+                "qBittorrent bejelentkezés sikertelen (ellenőrizd az URL-t, felhasználónevet és jelszót).",
+                "qBittorrent sign-in failed (check the URL, username and password)."
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        form: Option<&[(&str, String)]>,
+    ) -> Result<String, String> {
+        for attempt in 0..2 {
+            let url = format!("{}{}", self.base, path);
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .header("Referer", format!("{}/", self.base))
+                .header("Origin", &self.base)
+                .header("Cookie", &self.cookie);
+            if let Some(f) = form {
+                req = req.form(f);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| trf!("qBittorrent kapcsolódási hiba: {}", "qBittorrent connection error: {}", e))?;
+            let status = resp.status();
+            if status.as_u16() == 403 && attempt == 0 {
+                self.relogin()?;
+                continue;
+            }
+            let body = resp.text().map_err(|e| e.to_string())?;
+            if !status.is_success() {
+                return Err(trf!(
+                    "qBittorrent hiba: HTTP {} {}",
+                    "qBittorrent error: HTTP {} {}",
+                    status.as_u16(),
+                    body.trim()
+                ));
+            }
+            if body.trim() == "Fails." {
+                return Err(tr!("qBittorrent: a művelet nem sikerült.", "qBittorrent: the operation failed.").into());
+            }
+            return Ok(body);
+        }
+        Err(tr!("qBittorrent munkamenet lejárt.", "qBittorrent session expired.").into())
+    }
+
+    fn get_json(&mut self, path: &str) -> Result<Value, String> {
+        let body = self.send(reqwest::Method::GET, path, None)?;
+        serde_json::from_str(&body).map_err(|e| trf!("Érvénytelen qBittorrent válasz: {}", "Invalid qBittorrent response: {}", e))
+    }
+
+    fn add_urls(&mut self, uris: &[String], dest: &str) -> Result<(), String> {
+        let mut p: Vec<(&str, String)> = vec![("urls", uris.join("\n"))];
+        if let Some(sp) = qb_savepath(dest) {
+            p.push(("savepath", sp));
+        }
+        p.push(("autoTMM", "false".into()));
+        self.send(reqwest::Method::POST, "/api/v2/torrents/add", Some(&p)).map(|_| ())
+    }
+
+    fn add_file(&mut self, path: &Path, dest: &str) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            trf!(
+                "A torrent fájl olvasása nem sikerült ({}): {}",
+                "Could not read the torrent file ({}): {}",
+                path.display(),
+                e
+            )
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("upload.torrent")
+            .to_string();
+        let sp = qb_savepath(dest);
+        let url = format!("{}/api/v2/torrents/add", self.base);
+        for attempt in 0..2 {
+            let part = reqwest::blocking::multipart::Part::bytes(bytes.clone())
+                .file_name(name.clone())
+                .mime_str("application/x-bittorrent")
+                .map_err(|e| e.to_string())?;
+            let mut form = reqwest::blocking::multipart::Form::new().part("torrents", part);
+            if let Some(ref s) = sp {
+                form = form.text("savepath", s.clone());
+            }
+            form = form.text("autoTMM", "false");
+            let resp = self
+                .http
+                .post(&url)
+                .header("Referer", format!("{}/", self.base))
+                .header("Origin", &self.base)
+                .header("Cookie", &self.cookie)
+                .multipart(form)
+                .send()
+                .map_err(|e| trf!("qBittorrent kapcsolódási hiba: {}", "qBittorrent connection error: {}", e))?;
+            let status = resp.status();
+            if status.as_u16() == 403 && attempt == 0 {
+                self.relogin()?;
+                continue;
+            }
+            let body = resp.text().map_err(|e| e.to_string())?;
+            if status.as_u16() == 409 {
+                return Err(tr!(
+                    "a torrent már létezik a qBittorrentben (HTTP 409)",
+                    "the torrent already exists in qBittorrent (HTTP 409)"
+                )
+                .into());
+            }
+            if !status.is_success() || body.trim() == "Fails." {
+                return Err(trf!(
+                    "qBittorrent feltöltési hiba: HTTP {} {}",
+                    "qBittorrent upload error: HTTP {} {}",
+                    status.as_u16(),
+                    body.trim()
+                ));
+            }
+            return Ok(());
+        }
+        Err(tr!("qBittorrent munkamenet lejárt.", "qBittorrent session expired.").into())
+    }
+
+    fn list(&mut self) -> Result<Vec<Task>, String> {
+        let arr = self.get_json("/api/v2/torrents/info")?;
+        let mut out = Vec::new();
+        let Some(items) = arr.as_array() else {
+            return Ok(out);
+        };
+        for t in items {
+            let hash = t["hash"].as_str().unwrap_or("").to_string();
+            if hash.is_empty() {
+                continue;
+            }
+            let state = t["state"].as_str().unwrap_or("");
+            let status = qb_status(state);
+            let size = num(&t["size"]).or_else(|| num(&t["total_size"])).unwrap_or(0);
+            let amount_left = num(&t["amount_left"]).unwrap_or(0);
+            let downloaded = size.saturating_sub(amount_left);
+            let mut files = Vec::new();
+            if let Ok(farr) = self.get_json(&format!("/api/v2/torrents/files?hash={}", hash)) {
+                if let Some(fs) = farr.as_array() {
+                    for f in fs {
+                        let fsize = num(&f["size"]).unwrap_or(0);
+                        let prog = f["progress"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+                        let dl = if prog >= 0.9999 { fsize } else { (fsize as f64 * prog) as u64 };
+                        files.push(TaskFile {
+                            filename: f["name"].as_str().unwrap_or("").to_string(),
+                            size: fsize,
+                            downloaded: dl,
+                        });
+                    }
+                }
+            }
+            let save_path = t["save_path"].as_str().unwrap_or("");
+            let mut trackers = Vec::new();
+            if let Ok(tarr) = self.get_json(&format!("/api/v2/torrents/trackers?hash={}", hash)) {
+                if let Some(ts) = tarr.as_array() {
+                    for tr in ts {
+                        let url = tr["url"].as_str().unwrap_or("");
+                        if url.starts_with("**") {
+                            continue;
+                        }
+                        let code = tr["status"].as_i64().unwrap_or(1);
+                        let st = match code {
+                            2 => "success",
+                            3 => "updating",
+                            4 => "error",
+                            _ => "waiting",
+                        };
+                        trackers.push(TaskTracker {
+                            url: url.to_string(),
+                            status: st.to_string(),
+                            seeds: num(&tr["num_seeds"]).unwrap_or(0),
+                            peers: num(&tr["num_peers"]).unwrap_or(0),
+                        });
+                    }
+                }
+            }
+            out.push(Task {
+                id: hash,
+                title: t["name"].as_str().unwrap_or("").to_string(),
+                status: status.to_string(),
+                kind: "bt".into(),
+                size,
+                downloaded,
+                speed_down: num(&t["dlspeed"]).unwrap_or(0),
+                speed_up: num(&t["upspeed"]).unwrap_or(0),
+                uploaded: num(&t["uploaded"]).unwrap_or(0),
+                dest: qb_dest_from_save_path(save_path),
+                uri: t["magnet_uri"].as_str().unwrap_or("").to_string(),
+                username: "qBittorrent".into(),
+                create_time: num(&t["added_on"]).unwrap_or(0) as i64,
+                completed_time: num(&t["completion_on"]).unwrap_or(0) as i64,
+                eta: t["eta"].as_i64().unwrap_or(-1),
+                files,
+                trackers,
+                error_detail: if status == "error" { state.to_string() } else { String::new() },
+            });
+        }
+        out.sort_by(|a, b| b.create_time.cmp(&a.create_time));
+        Ok(out)
+    }
+
+    fn action(&mut self, newer: &str, older: &str, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let p = vec![("hashes", ids.join("|"))];
+        match self.send(reqwest::Method::POST, newer, Some(&p)) {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("HTTP 404") || e.contains("HTTP 405") => {
+                self.send(reqwest::Method::POST, older, Some(&p)).map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn start(&mut self, ids: &[String]) -> Result<(), String> {
+        self.action("/api/v2/torrents/start", "/api/v2/torrents/resume", ids)
+    }
+
+    fn stop(&mut self, ids: &[String]) -> Result<(), String> {
+        self.action("/api/v2/torrents/stop", "/api/v2/torrents/pause", ids)
+    }
+
+    fn delete(&mut self, ids: &[String], files: bool) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let p = vec![
+            ("hashes", ids.join("|")),
+            ("deleteFiles", if files { "true" } else { "false" }.to_string()),
+        ];
+        self.send(reqwest::Method::POST, "/api/v2/torrents/delete", Some(&p)).map(|_| ())
+    }
+
+    fn set_location(&mut self, ids: &[String], dest: &str) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Some(location) = qb_savepath(dest) else {
+            return Err(tr!("Adj meg célmappát.", "Enter a destination folder.").into());
+        };
+        let p = vec![
+            ("hashes", ids.join("|")),
+            ("location", location),
+        ];
+        self.send(reqwest::Method::POST, "/api/v2/torrents/setLocation", Some(&p)).map(|_| ())
+    }
+}
+
 enum Cmd {
     Login(Creds),
+    SetQb(QbCreds),
+    SetSource(TaskSource),
     Logout,
     Refresh,
     Add { uris: Vec<String>, files: Vec<PathBuf>, dest: String },
@@ -1213,6 +1651,8 @@ struct SshJob {
     sudo: bool,
     /// Quiet mode: output is not written to the console but returned for processing (Probe)
     quiet: bool,
+    /// Extra data written to the remote stdin after the sudo password (e.g. script to install)
+    stdin_data: Option<String>,
 }
 
 enum Event {
@@ -1229,8 +1669,29 @@ enum Event {
     Folders(Result<(String, Vec<FolderEntry>), String>),
 }
 
+fn ensure_qb_client(qb: &mut Option<QbClient>, qb_cfg: &Option<QbCreds>) -> Result<(), String> {
+    if qb.is_some() {
+        return Ok(());
+    }
+    let Some(cfg) = qb_cfg.as_ref() else {
+        return Err(tr!(
+            "A qBittorrent nincs beállítva. Add meg a WebUI URL-jét, felhasználónevét és jelszavát a beállításokban.",
+            "qBittorrent is not configured. Enter its WebUI URL, username and password in Settings."
+        )
+        .into());
+    };
+    if !cfg.enabled {
+        return Err(tr!("A qBittorrent mód ki van kapcsolva.", "qBittorrent mode is disabled.").into());
+    }
+    *qb = Some(QbClient::login(cfg)?);
+    Ok(())
+}
+
 fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
     let mut session: Option<Session> = None;
+    let mut qb_cfg: Option<QbCreds> = None;
+    let mut qb: Option<QbClient> = None;
+    let mut source = TaskSource::DownloadStation;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Login(c) => match Session::login(c) {
@@ -1243,8 +1704,22 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     let _ = tx.send(Event::Error(e));
                 }
             },
+            Cmd::SetQb(c) => {
+                let enabled = c.enabled;
+                qb_cfg = Some(c);
+                qb = None;
+                if enabled {
+                    if let Err(e) = ensure_qb_client(&mut qb, &qb_cfg) {
+                        let _ = tx.send(Event::Error(e));
+                    }
+                }
+            }
+            Cmd::SetSource(src) => {
+                source = src;
+            }
             Cmd::Logout => {
                 session = None;
+                qb = None;
                 let _ = tx.send(Event::LoggedOut);
             }
             Cmd::Ssh(job) => {
@@ -1267,10 +1742,82 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     ctx.request_repaint();
                     continue;
                 };
+                let use_qb = source == TaskSource::QBittorrent;
                 let is_refresh = matches!(other, Cmd::Refresh | Cmd::SysInfo | Cmd::ListFolders(_));
                 let result: Result<Option<Event>, String> = match other {
-                    Cmd::Refresh => s.list().map(|t| Some(Event::Tasks(t))),
+                    Cmd::Refresh => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            qb.as_mut().unwrap().list().map(|t| Some(Event::Tasks(t)))
+                        } else {
+                            s.list().map(|t| Some(Event::Tasks(t)))
+                        }
+                    })(),
                     Cmd::Add { uris, files, dest } => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            let client = qb.as_mut().unwrap();
+                            let mut ok_links = 0usize;
+                            let mut ok_files = 0usize;
+                            let mut errors: Vec<String> = Vec::new();
+                            if !uris.is_empty() {
+                                match client.add_urls(&uris, &dest) {
+                                    Ok(_) => ok_links = uris.len(),
+                                    Err(e) => errors.push(format!("{} link: {}", uris.len(), e)),
+                                }
+                            }
+                            for f in &files {
+                                let fname = f
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("?")
+                                    .to_string();
+                                match client.add_file(f, &dest) {
+                                    Ok(_) => ok_files += 1,
+                                    Err(e) => errors.push(format!("{}: {}", fname, e)),
+                                }
+                            }
+                            let sent = if ok_links > 0 && ok_files > 0 {
+                                trf!(
+                                    "{} link és {} torrent fájl elküldve a qBittorrentnek",
+                                    "{} link(s) and {} torrent file(s) sent to qBittorrent",
+                                    ok_links,
+                                    ok_files
+                                )
+                            } else if ok_links > 0 {
+                                trf!(
+                                    "{} link elküldve a qBittorrentnek",
+                                    "{} link(s) sent to qBittorrent",
+                                    ok_links
+                                )
+                            } else if ok_files == 1 {
+                                tr!(
+                                    "1 torrent fájl elküldve a qBittorrentnek",
+                                    "1 torrent file sent to qBittorrent"
+                                )
+                                .to_string()
+                            } else {
+                                trf!(
+                                    "{} torrent fájl elküldve a qBittorrentnek",
+                                    "{} torrent file(s) sent to qBittorrent",
+                                    ok_files
+                                )
+                            };
+                            if errors.is_empty() {
+                                return Ok(Some(Event::Info(sent)));
+                            }
+                            let failed = errors.join("; ");
+                            let msg: String = if ok_links + ok_files > 0 {
+                                trf!("{} Hiba: {}", "{} Failed: {}", sent, failed)
+                            } else {
+                                trf!(
+                                    "qBittorrent feltöltési hiba: {}",
+                                    "qBittorrent upload error: {}",
+                                    failed
+                                )
+                            };
+                            return Err(msg);
+                        }
                         if !uris.is_empty() {
                             s.create(&uris, &dest)?;
                         }
@@ -1289,22 +1836,70 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                         };
                         Ok(Some(Event::Info(msg)))
                     })(),
-                    Cmd::Pause(ids) => s.action("pause", &ids).map(|_| None),
-                    Cmd::Resume(ids) => s.action("resume", &ids).map(|_| None),
-                    Cmd::Delete { ids, files, file_ids } => s.delete_tasks(&ids, files, &file_ids).map(|m| Some(Event::Info(m))),
-                    Cmd::EditDest { ids, dest } => s.set_destination(&ids, &dest).map(|_| {
-                        let msg = if ids.len() > 1 {
-                            trf!("Célmappa módosítva ({} feladat).", "Destination changed ({} tasks).", ids.len())
+                    Cmd::Pause(ids) => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            qb.as_mut().unwrap().stop(&ids).map(|_| None)
                         } else {
-                            tr!("Célmappa módosítva.", "Destination changed.").to_string()
-                        };
-                        Some(Event::Info(msg))
-                    }),
-                    Cmd::Complete(ids) => s.complete_tasks(&ids).map(|_| {
-                        Some(Event::Info(
-                            tr!("Feladat befejezettnek jelölve.", "Task marked as finished.").into(),
-                        ))
-                    }),
+                            s.action("pause", &ids).map(|_| None)
+                        }
+                    })(),
+                    Cmd::Resume(ids) => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            qb.as_mut().unwrap().start(&ids).map(|_| None)
+                        } else {
+                            s.action("resume", &ids).map(|_| None)
+                        }
+                    })(),
+                    Cmd::Delete { ids, files, file_ids } => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            qb.as_mut().unwrap().delete(&ids, files).map(|_| {
+                                let msg: String = if files {
+                                    tr!("Feladat és letöltött fájlok törölve.", "Task and downloaded files deleted.").into()
+                                } else {
+                                    tr!("Feladat törölve (a fájlok megmaradtak).", "Task removed (the files were kept).").into()
+                                };
+                                Some(Event::Info(msg))
+                            })
+                        } else {
+                            s.delete_tasks(&ids, files, &file_ids).map(|m| Some(Event::Info(m)))
+                        }
+                    })(),
+                    Cmd::EditDest { ids, dest } => (|| -> Result<Option<Event>, String> {
+                        if use_qb {
+                            ensure_qb_client(&mut qb, &qb_cfg)?;
+                            qb.as_mut().unwrap().set_location(&ids, &dest).map(|_| {
+                                let msg = if ids.len() > 1 {
+                                    trf!("{} torrent áthelyezve.", "{} torrents moved.", ids.len())
+                                } else {
+                                    tr!("Torrent áthelyezve.", "Torrent moved.").to_string()
+                                };
+                                Some(Event::Info(msg))
+                            })
+                        } else {
+                            s.set_destination(&ids, &dest).map(|_| {
+                                let msg = if ids.len() > 1 {
+                                    trf!("Célmappa módosítva ({} feladat).", "Destination changed ({} tasks).", ids.len())
+                                } else {
+                                    tr!("Célmappa módosítva.", "Destination changed.").to_string()
+                                };
+                                Some(Event::Info(msg))
+                            })
+                        }
+                    })(),
+                    Cmd::Complete(ids) => {
+                        if use_qb {
+                            Ok(None)
+                        } else {
+                            s.complete_tasks(&ids).map(|_| {
+                                Some(Event::Info(
+                                    tr!("Feladat befejezettnek jelölve.", "Task marked as finished.").into(),
+                                ))
+                            })
+                        }
+                    }
                     Cmd::ListFolders(path) => {
                         let res = match path {
                             None => s.list_shares().map(|e| (String::new(), e)),
@@ -1326,7 +1921,13 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                 }
                 // Refresh the list after an action (unless the action was a refresh)
                 if !is_refresh {
-                    if let Some(s) = session.as_mut() {
+                    if use_qb {
+                        if let Some(client) = qb.as_mut() {
+                            if let Ok(t) = client.list() {
+                                let _ = tx.send(Event::Tasks(t));
+                            }
+                        }
+                    } else if let Some(s) = session.as_mut() {
                         if let Ok(t) = s.list() {
                             let _ = tx.send(Event::Tasks(t));
                         }
@@ -1430,6 +2031,11 @@ fn run_ssh(job: &SshJob, tx: &Sender<Event>, ctx: &egui::Context, mut cap: Optio
         // The password is passed via stdin, so it doesn't show up in the NAS process list
         let _ = ch.write_all(format!("{}\n", job.pass).as_bytes());
         let _ = ch.flush();
+    }
+    if let Some(data) = &job.stdin_data {
+        let _ = ch.write_all(data.as_bytes());
+        let _ = ch.flush();
+        let _ = ch.send_eof();
     }
 
     let mut buf = [0u8; 4096];
@@ -1809,11 +2415,25 @@ fn fmt_ts(secs: i64) -> String {
         .unwrap_or_else(|| "–".into())
 }
 
+/// Remaining seconds for an active download (qBittorrent eta or size/speed fallback)
+fn task_eta_secs(t: &Task) -> Option<u64> {
+    if t.status != "downloading" {
+        return None;
+    }
+    // qBittorrent uses 8640000 for "infinite"/unknown
+    if t.eta > 0 && t.eta < 8_640_000 {
+        return Some(t.eta as u64);
+    }
+    if t.size > t.downloaded && t.speed_down > 0 {
+        return Some((t.size - t.downloaded) / t.speed_down);
+    }
+    None
+}
+
 fn task_eta(t: &Task) -> String {
-    if t.status == "downloading" && t.size > t.downloaded && t.speed_down > 0 {
-        fmt_eta((t.size - t.downloaded) / t.speed_down)
-    } else {
-        tr!("Nem áll rendelkezésre", "Not available").into()
+    match task_eta_secs(t) {
+        Some(secs) => fmt_eta(secs),
+        None => tr!("Nem áll rendelkezésre", "Not available").into(),
     }
 }
 
@@ -2533,10 +3153,10 @@ enum RowAction {
     Toggle,
 }
 
-/// A task row: name, status badge, progress and action buttons
+/// A task row: title + actions, status/size/speed + ETA, progress bar and added time
 fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected: bool) -> Option<RowAction> {
     let w = ui.available_width();
-    let (rect, row_resp) = ui.allocate_exact_size(vec2(w, 88.0), Sense::click());
+    let (rect, row_resp) = ui.allocate_exact_size(vec2(w, 112.0), Sense::click());
     let mut act = None;
     if !ui.is_rect_visible(rect) {
         return None;
@@ -2557,17 +3177,17 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     let base_id = ui.id();
     let id = |k: &str| base_id.with((k, &t.id));
 
-    // Multi-select checkbox
+    // Multi-select checkbox (vertically centered)
     let cb_rect = Rect::from_center_size(
-        pos2(rect.left() + 23.0, rect.center().y),
+        pos2(rect.left() + 24.0, rect.center().y),
         vec2(22.0, 22.0),
     );
     if checkbox_at(ui, p, cb_rect, id("select"), selected, tr!("Kijelölés", "Select")) {
         act = Some(RowAction::Select);
     }
 
-    // Expand arrow (clicking the row shows task details and the speed chart)
-    let cc = pos2(rect.left() + 44.0, rect.center().y);
+    // Expand arrow
+    let cc = pos2(rect.left() + 46.0, rect.center().y);
     let chev = Stroke::new(1.6_f32, p.muted_fg);
     if expanded {
         ui.painter().add(Shape::line(vec![pos2(cc.x - 4.0, cc.y - 2.0), pos2(cc.x, cc.y + 2.5), pos2(cc.x + 4.0, cc.y - 2.0)], chev));
@@ -2576,64 +3196,103 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     }
 
     let done = task_is_done_status(&t.status);
-    let pad = 62.0;
+    let left_x = rect.left() + 66.0;
+    let right_x = rect.right() - 20.0;
+    let top = rect.top() + 13.0;
+
+    // Action buttons on the title line, right-aligned
     let (btn, gap) = (30.0, 4.0);
     let btns_w = 4.0 * btn + 3.0 * gap;
-    let left_x = rect.left() + pad;
-    let right_x = rect.right() - pad;
-    let left_w = (right_x - btns_w - 16.0 - left_x).max(80.0);
-    let top = rect.top() + 14.0;
+    let bx0 = right_x - btns_w;
+    let cy = top + 10.0;
+    let slot = |i: usize| {
+        Rect::from_center_size(
+            pos2(bx0 + btn / 2.0 + i as f32 * (btn + gap), cy),
+            vec2(btn, btn),
+        )
+    };
 
     // Title
-    let title = ellipsized(ui, &t.title, bold(14.5), p.fg, left_w);
-    let title_rect = Rect::from_min_size(pos2(left_x, top), vec2(left_w, 20.0));
+    let title_w = (bx0 - 12.0 - left_x).max(120.0);
+    let title = ellipsized(ui, &t.title, bold(14.5), p.fg, title_w);
+    let title_rect = Rect::from_min_size(pos2(left_x, top), vec2(title_w, 20.0));
     ui.painter().galley(title_rect.min, title, p.fg);
     let _ = ui
         .interact(title_rect, ui.id().with(("title", &t.id)), Sense::hover())
         .on_hover_text(&t.title);
 
-    // Status badge
-    let y2 = top + 26.0;
+    // Second line: status badge | size | speed | ... | ETA or completed (right-aligned)
+    let y2 = top + 27.0;
     let (b_fill, b_stroke, b_text) = match t.status.as_str() {
         "downloading" => (p.primary, Stroke::NONE, p.primary_fg),
         "error" => (p.destructive, Stroke::NONE, Color32::from_rgb(250, 250, 250)),
         "finished" => (Color32::TRANSPARENT, Stroke::new(1.0_f32, p.input), p.fg),
         _ => (p.accent, Stroke::NONE, p.fg),
     };
-    let badge = ui
-        .painter()
-        .layout_no_wrap(status_hu(&t.status).to_string(), bold(11.5), b_text);
-    let badge_w = badge.size().x + 18.0;
+    let badge = ellipsized(ui, status_hu(&t.status), bold(11.5), b_text, 92.0);
+    let badge_w = (badge.size().x + 18.0).min(110.0);
     let badge_rect = Rect::from_min_size(pos2(left_x, y2), vec2(badge_w, 20.0));
-    ui.painter()
-        .rect(badge_rect, Rounding::same(10.0), b_fill, b_stroke);
-    ui.painter()
-        .galley(badge_rect.center() - badge.size() / 2.0, badge, b_text);
+    ui.painter().rect(badge_rect, Rounding::same(10.0), b_fill, b_stroke);
+    ui.painter().galley(badge_rect.center() - badge.size() / 2.0, badge, b_text);
 
-    // Statistics
+    // Fixed columns keep values aligned across rows
+    let col_size_x = left_x + 124.0;
+    let col_speed_x = left_x + 300.0;
+
     let size_txt = if t.size > 0 { fmt_bytes(t.size) } else { "–".to_string() };
-    let mut stats = if t.status == "finished" {
+    let stats = if done {
         size_txt
     } else {
         format!("{} / {}", fmt_bytes(t.downloaded), size_txt)
     };
-    match t.status.as_str() {
+    let size_w = (col_speed_x - 14.0 - col_size_x).max(60.0);
+    let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, size_w);
+    ui.painter().galley(
+        pos2(col_size_x, y2 + 10.0 - sg.size().y / 2.0),
+        sg,
+        p.muted_fg,
+    );
+
+    let speed_txt = match t.status.as_str() {
         "downloading" => {
-            stats += &format!("   ↓ {}/s", fmt_bytes(t.speed_down));
+            let mut s = format!("↓ {}/s", fmt_bytes(t.speed_down));
             if t.speed_up > 0 {
-                stats += &format!("   ↑ {}/s", fmt_bytes(t.speed_up));
+                s += &format!("   ↑ {}/s", fmt_bytes(t.speed_up));
             }
-            if t.speed_down > 0 && t.size > t.downloaded {
-                stats += &trf!("   ·   {} hátra", "   ·   {} left", fmt_eta((t.size - t.downloaded) / t.speed_down));
-            }
+            s
         }
-        "seeding" => stats += &format!("   ↑ {}/s", fmt_bytes(t.speed_up)),
-        _ => {}
+        "seeding" => format!("↑ {}/s", fmt_bytes(t.speed_up)),
+        _ => String::new(),
+    };
+
+    let right_info = if t.status == "downloading" {
+        format!(
+            "{} {}",
+            tr!("Hátra:", "Left:"),
+            task_eta_secs(t).map(fmt_eta).unwrap_or_else(|| "–".into())
+        )
+    } else if t.completed_time > 0 {
+        format!("{} {}", tr!("Befejezve:", "Completed:"), fmt_ts(t.completed_time))
+    } else {
+        String::new()
+    };
+    let eta_w = if right_info.is_empty() {
+        0.0
+    } else {
+        let g = ellipsized(ui, &right_info, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, 230.0);
+        let w = g.size().x;
+        ui.painter().galley(pos2(right_x - w, y2 + 10.0 - g.size().y / 2.0), g, p.muted_fg);
+        w
+    };
+    if !speed_txt.is_empty() {
+        let speed_w = (right_x - eta_w - 14.0 - col_speed_x).max(60.0);
+        let sp = ellipsized(ui, &speed_txt, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, speed_w);
+        ui.painter().galley(
+            pos2(col_speed_x, y2 + 10.0 - sp.size().y / 2.0),
+            sp,
+            p.muted_fg,
+        );
     }
-    let sx = left_x + badge_w + 10.0;
-    let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, (left_w - badge_w - 10.0).max(40.0));
-    ui.painter()
-        .galley(pos2(sx, y2 + 10.0 - sg.size().y / 2.0), sg, p.muted_fg);
 
     // Progress bar
     let frac = if t.status == "finished" {
@@ -2643,8 +3302,8 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     } else {
         0.0
     };
-    let y3 = y2 + 20.0 + 12.0;
-    let bar = Rect::from_min_size(pos2(left_x, y3), vec2(left_w - 46.0, 6.0));
+    let y3 = y2 + 30.0;
+    let bar = Rect::from_min_size(pos2(left_x, y3), vec2((right_x - left_x - 46.0).max(60.0), 6.0));
     ui.painter().rect_filled(bar, Rounding::same(3.0), p.border);
     if frac > 0.0 {
         let fill = match t.status.as_str() {
@@ -2660,22 +3319,20 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         );
     }
     ui.painter().text(
-        pos2(left_x + left_w, y3 + 3.0),
+        pos2(right_x, y3 + 3.0),
         Align2::RIGHT_CENTER,
         format!("{}%", (frac * 100.0).floor() as u32),
         FontId::new(12.5, FontFamily::Proportional),
         p.muted_fg,
     );
 
+    // Added date on its own line, aligned with the title
+    let added_txt = trf!("Hozzáadva: {}", "Added: {}", fmt_ts(t.create_time));
+    let y4 = y3 + 20.0;
+    let ag = ellipsized(ui, &added_txt, FontId::new(12.0, FontFamily::Proportional), p.muted_fg, right_x - left_x);
+    ui.painter().galley(pos2(left_x, y4), ag, p.muted_fg);
+
     // Action buttons
-    let bx0 = right_x - btns_w;
-    let cy = rect.center().y;
-    let slot = |i: usize| {
-        Rect::from_center_size(
-            pos2(bx0 + btn / 2.0 + i as f32 * (btn + gap), cy),
-            vec2(btn, btn),
-        )
-    };
     if icon_button_at(ui, p, slot(0), id("pause"), Icon::Pause, tr!("Szüneteltetés", "Pause"), can_pause(&t.status), false) {
         act = Some(RowAction::Pause);
     }
@@ -3035,8 +3692,8 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
     task_detail_row(ui, p, tr!("Típus", "Type"), &kind);
     task_detail_row(ui, p, tr!("Felhasználónév", "Username"), &dash(&t.username));
     task_detail_row(ui, p, tr!("URL", "URL"), &dash(&t.uri));
-    task_detail_row(ui, p, tr!("Létrehozott idő", "Created"), &fmt_ts(t.create_time));
-    task_detail_row(ui, p, tr!("Teljesítés ideje", "Completed"), &fmt_ts(t.completed_time));
+    task_detail_row(ui, p, tr!("Hozzáadva", "Added"), &fmt_ts(t.create_time));
+    task_detail_row(ui, p, tr!("Befejezve", "Completed"), &fmt_ts(t.completed_time));
     task_detail_row(ui, p, tr!("Letöltve", "Downloaded"), &fmt_bytes(t.downloaded));
     if t.uploaded > 0 || matches!(t.status.as_str(), "seeding" | "finished") {
         task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
@@ -3085,6 +3742,88 @@ enum Tab {
     Downloads,
     System,
     Maintenance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskSource {
+    DownloadStation,
+    QBittorrent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskFilter {
+    All,
+    Done,
+    Unfinished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskSort {
+    Added,
+    Name,
+    Size,
+    Downloaded,
+    Completed,
+    Progress,
+    Speed,
+    Eta,
+}
+
+impl TaskSort {
+    const ALL: [TaskSort; 8] = [
+        TaskSort::Added,
+        TaskSort::Name,
+        TaskSort::Size,
+        TaskSort::Downloaded,
+        TaskSort::Completed,
+        TaskSort::Progress,
+        TaskSort::Speed,
+        TaskSort::Eta,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            TaskSort::Added => tr!("Hozzáadva", "Added"),
+            TaskSort::Name => tr!("Név (ABC)", "Name (A-Z)"),
+            TaskSort::Size => tr!("Méret", "Size"),
+            TaskSort::Downloaded => tr!("Letöltve", "Downloaded"),
+            TaskSort::Completed => tr!("Befejezve", "Completed"),
+            TaskSort::Progress => tr!("Haladás", "Progress"),
+            TaskSort::Speed => tr!("Sebesség", "Speed"),
+            TaskSort::Eta => tr!("Hátralévő idő", "Time left"),
+        }
+    }
+
+    fn default_desc(self) -> bool {
+        !matches!(self, TaskSort::Name | TaskSort::Eta)
+    }
+}
+
+fn cmp_tasks(a: &Task, b: &Task, sort: TaskSort) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match sort {
+        TaskSort::Added => a.create_time.cmp(&b.create_time),
+        TaskSort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        TaskSort::Size => a.size.cmp(&b.size),
+        TaskSort::Downloaded => a.downloaded.cmp(&b.downloaded),
+        TaskSort::Completed => a.completed_time.cmp(&b.completed_time),
+        TaskSort::Progress => {
+            let pa = if a.size > 0 { a.downloaded as f64 / a.size as f64 } else { 0.0 };
+            let pb = if b.size > 0 { b.downloaded as f64 / b.size as f64 } else { 0.0 };
+            pa.partial_cmp(&pb).unwrap_or(Ordering::Equal)
+        }
+        TaskSort::Speed => a.speed_down.cmp(&b.speed_down),
+        TaskSort::Eta => task_eta_secs(a)
+            .unwrap_or(u64::MAX)
+            .cmp(&task_eta_secs(b).unwrap_or(u64::MAX)),
+    }
+}
+
+fn sort_tasks(tasks: &mut [Task], sort: TaskSort, desc: bool) {
+    tasks.sort_by(|a, b| {
+        let primary = if desc { cmp_tasks(b, a, sort) } else { cmp_tasks(a, b, sort) };
+        primary.then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -3265,6 +4004,14 @@ struct App {
     otp: String,
     insecure: bool,
     smb_host: String,
+    qb_use: bool,
+    qb_url: String,
+    qb_user: String,
+    qb_pass: String,
+    task_source: TaskSource,
+    task_filter: TaskFilter,
+    task_sort: TaskSort,
+    task_sort_desc: bool,
     dark: bool,
     show_settings: bool,
     remember: bool,
@@ -3300,6 +4047,8 @@ struct App {
     ssh_running: bool,
     ssh_cmd: String,
     ssh_sudo: bool,
+    jellyfin_dir: String,
+    jellyfin_config: String,
     confirm_upgrade: bool,
 
     tx: Sender<Cmd>,
@@ -3330,6 +4079,10 @@ impl App {
         let cfg = load_config();
         let cfg_remember = cfg.remember;
         let cfg_dest = cfg.dest.clone();
+        let cfg_ssh_cmd = cfg.ssh_cmd.clone();
+        let cfg_jellyfin_dir = cfg.jellyfin_dir.clone();
+        let cfg_jellyfin_config = cfg.jellyfin_config.clone();
+        let initial_task_source = if cfg.qb_use { TaskSource::QBittorrent } else { TaskSource::DownloadStation };
         set_lang_en(cfg.lang == "en");
         setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &Pal::new(cfg.dark), cfg.dark);
@@ -3360,6 +4113,14 @@ impl App {
             user: cfg.user.clone(),
             insecure: cfg.insecure,
             smb_host: cfg.smb_host.clone(),
+            qb_use: cfg.qb_use,
+            qb_url: cfg.qb_url.clone(),
+            qb_user: cfg.qb_user.clone(),
+            qb_pass: String::new(),
+            task_source: initial_task_source,
+            task_filter: TaskFilter::All,
+            task_sort: TaskSort::Added,
+            task_sort_desc: true,
             ssh_port: cfg.ssh_port.clone(),
             dark: cfg.dark,
             show_settings: false,
@@ -3388,8 +4149,10 @@ impl App {
             last_sys: Instant::now(),
             ssh_log: String::new(),
             ssh_running: false,
-            ssh_cmd: String::new(),
+            ssh_cmd: cfg_ssh_cmd,
             ssh_sudo: true,
+            jellyfin_dir: cfg_jellyfin_dir,
+            jellyfin_config: cfg_jellyfin_config,
             confirm_upgrade: false,
             tx: cmd_tx,
             rx: ev_rx,
@@ -3399,6 +4162,12 @@ impl App {
             quitting: false,
             last_metrics_save: Instant::now(),
         };
+        migrate_legacy_did(&app.cfg, &app.did_key());
+        if !app.qb_url.trim().is_empty() && !app.qb_user.trim().is_empty() {
+            if let Some(pw) = secret::load(&app.qb_secret_key()) {
+                app.qb_pass = pw;
+            }
+        }
         // Automatic sign-in if the password is saved
         if app.remember && !app.host.trim().is_empty() && !app.user.trim().is_empty() {
             if let Some(pw) = secret::load(&app.secret_key()) {
@@ -3412,6 +4181,26 @@ impl App {
     /// Key of the saved password in the credential manager
     fn secret_key(&self) -> String {
         format!("{}@{}", self.user.trim(), self.base_url())
+    }
+
+    /// Key of the saved 2FA device token in the credential manager
+    fn did_key(&self) -> String {
+        format!("{}@{}#did", self.user.trim(), self.base_url())
+    }
+
+    /// Key of the saved qBittorrent WebUI password in the credential manager
+    fn qb_secret_key(&self) -> String {
+        format!("qb:{}@{}", self.qb_user.trim(), self.qb_url.trim().trim_end_matches('/'))
+    }
+
+    fn qb_creds(&self) -> QbCreds {
+        QbCreds {
+            enabled: self.qb_use,
+            url: self.qb_url.trim().trim_end_matches('/').to_string(),
+            user: self.qb_user.trim().to_string(),
+            pass: self.qb_pass.clone(),
+            insecure: self.insecure,
+        }
     }
 
     fn base_url(&self) -> String {
@@ -3445,9 +4234,11 @@ impl App {
             user: self.user.trim().to_string(),
             pass: self.pass.clone(),
             otp: self.otp.clone(),
-            did: self.cfg.did.clone(),
+            did: secret::load(&self.did_key()).unwrap_or_default(),
             insecure: self.insecure,
         }));
+        let _ = self.tx.send(Cmd::SetQb(self.qb_creds()));
+        let _ = self.tx.send(Cmd::SetSource(self.task_source));
     }
 
     fn poll_events(&mut self) {
@@ -3473,7 +4264,9 @@ impl App {
                         secret::delete(&key);
                     }
                     if let Some(d) = did {
-                        self.cfg.did = d;
+                        if !d.trim().is_empty() {
+                            secret::save(&self.did_key(), d.trim());
+                        }
                     }
                     save_config(&self.cfg);
                     self.info(tr!("Csatlakozva.", "Connected."));
@@ -3525,17 +4318,21 @@ impl App {
                         Vec::new()
                     };
                     self.metrics.begin();
+                    let stat_prefix = match self.task_source {
+                        TaskSource::DownloadStation => "ds",
+                        TaskSource::QBittorrent => "qb",
+                    };
                     let (mut down, mut up) = (0.0f32, 0.0f32);
                     for x in &t {
                         down += x.speed_down as f32;
                         up += x.speed_up as f32;
                         if matches!(x.status.as_str(), "downloading" | "seeding") {
-                            self.metrics.put(&format!("t:{}:down", x.id), x.speed_down as f32);
-                            self.metrics.put(&format!("t:{}:up", x.id), x.speed_up as f32);
+                            self.metrics.put(&format!("t:{}:{}:down", stat_prefix, x.id), x.speed_down as f32);
+                            self.metrics.put(&format!("t:{}:{}:up", stat_prefix, x.id), x.speed_up as f32);
                         }
                     }
-                    self.metrics.put("dl:down", down);
-                    self.metrics.put("dl:up", up);
+                    self.metrics.put(&format!("dl:{}:down", stat_prefix), down);
+                    self.metrics.put(&format!("dl:{}:up", stat_prefix), up);
                     let live: HashSet<String> = t.iter().map(|x| x.id.clone()).collect();
                     self.selected.retain(|id| live.contains(id));
                     self.tasks = t;
@@ -4027,10 +4824,13 @@ impl eframe::App for App {
                 }
             }
             tray::Action::Quit => {
+                // The window may be hidden to the tray, where ViewportCommand::Close does not
+                // reliably end the process. Persist state, drop the tray icon and exit directly.
                 self.metrics.save_history();
                 self.persist_dest();
                 self.quitting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.tray = None;
+                std::process::exit(0);
             }
             tray::Action::None => {}
         }
@@ -4100,10 +4900,10 @@ impl eframe::App for App {
 
         // Content
         let content_w = if self.logged_in { 960.0 } else { 420.0 };
-        let side = ((ctx.screen_rect().width() - content_w) / 2.0).max(20.0);
         egui::CentralPanel::default()
             .frame(Frame::none().fill(p.bg))
             .show(ctx, |ui| {
+                let side = ((ui.available_width() - content_w) / 2.0).max(20.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     Frame::none()
                         .inner_margin(Margin { left: side, right: side, top: 24.0, bottom: 24.0 })
@@ -4155,7 +4955,7 @@ impl App {
         }
         ui.add_space(8.0);
         ui.label(RichText::new("SynoDash").font(bold(24.0)).color(p.fg));
-        ui.label(muted(p, "Synology Download Station"));
+        ui.label(muted(p, "Download Station / qBittorrent"));
         ui.label(muted(p, tr!("Jelentkezz be a NAS-odra a letöltések kezeléséhez.", "Sign in to your NAS to manage your downloads.")));
         ui.add_space(8.0);
 
@@ -4262,6 +5062,52 @@ impl App {
                         .desired_width(120.0)
                         .margin(vec2(10.0, 8.0)),
                 );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new(tr!("Letöltéskezelés qBittorrenttel", "Manage downloads with qBittorrent")).font(bold(15.0)).color(p.fg));
+                ui.checkbox(
+                    &mut self.qb_use,
+                    RichText::new(tr!(
+                        "qBittorrent használata a Download Station helyett",
+                        "Use qBittorrent instead of Download Station"
+                    ))
+                    .size(13.0),
+                );
+                ui.add_space(6.0);
+                field(
+                    ui,
+                    p,
+                    tr!("qBittorrent WebUI URL", "qBittorrent WebUI URL"),
+                    &mut self.qb_url,
+                    "http://192.0.2.10:8080",
+                    false,
+                );
+                ui.add_space(8.0);
+                field(
+                    ui,
+                    p,
+                    tr!("qBittorrent felhasználónév", "qBittorrent username"),
+                    &mut self.qb_user,
+                    "admin",
+                    false,
+                );
+                ui.add_space(8.0);
+                field(
+                    ui,
+                    p,
+                    tr!("qBittorrent jelszó", "qBittorrent password"),
+                    &mut self.qb_pass,
+                    "",
+                    true,
+                );
+                ui.label(muted(
+                    p,
+                    tr!(
+                        "A jelszó a Windows Credential Managerbe kerül (nem a config.json-ba).",
+                        "The password is stored in the Windows Credential Manager (not in config.json)."
+                    ),
+                ));
+                ui.add_space(6.0);
                 if let Some(e) = &example {
                     ui.label(muted(p, trf!("Így nyílik meg az első feladat mappája: {}", "This is how the first task's folder will open: {}", e)));
                 }
@@ -4301,11 +5147,39 @@ impl App {
             self.show_settings = !self.show_settings;
         }
         if save_settings {
+            let prev_qb = self.cfg.qb_use;
             self.cfg.smb_host = self.smb_host.clone();
             self.cfg.ssh_port = self.ssh_port.clone();
             self.cfg.dest = self.dest.trim().to_string();
+            self.cfg.qb_use = self.qb_use;
+            self.cfg.qb_url = self.qb_url.trim().trim_end_matches('/').to_string();
+            self.cfg.qb_user = self.qb_user.trim().to_string();
+            let qk = self.qb_secret_key();
+            if !self.cfg.qb_url.is_empty() && !self.cfg.qb_user.is_empty() {
+                if self.qb_pass.is_empty() {
+                    secret::delete(&qk);
+                } else {
+                    secret::save(&qk, &self.qb_pass);
+                }
+            }
             save_config(&self.cfg);
             self.show_settings = false;
+            if prev_qb != self.cfg.qb_use || (!self.cfg.qb_use && self.task_source == TaskSource::QBittorrent) {
+                self.task_source = if self.cfg.qb_use {
+                    TaskSource::QBittorrent
+                } else {
+                    TaskSource::DownloadStation
+                };
+                self.tasks.clear();
+                self.selected.clear();
+                self.tasks_loaded = false;
+            }
+            let _ = self.tx.send(Cmd::SetQb(self.qb_creds()));
+            let _ = self.tx.send(Cmd::SetSource(self.task_source));
+            if self.logged_in {
+                let _ = self.tx.send(Cmd::Refresh);
+                self.last_refresh = Instant::now();
+            }
             self.info(tr!("Beállítások elmentve.", "Settings saved."));
         }
         if toggle_lang {
@@ -4351,21 +5225,22 @@ impl App {
         let (mut do_pause, mut do_resume, mut do_delete, mut clear, mut do_edit_dest) =
             (false, false, false, false, false);
         // Align the bar with the centered content/cards (same side margin as the page content)
-        let side = ((ctx.screen_rect().width() - 960.0) / 2.0).max(20.0);
         egui::TopBottomPanel::bottom("selection_bar")
             .frame(
                 Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .inner_margin(Margin {
-                        left: side,
-                        right: side,
+                        left: 0.0,
+                        right: 0.0,
                         top: 10.0,
                         bottom: 10.0,
                     }),
             )
             .show(ctx, |ui| {
+                let side = ((ui.available_width() - 960.0) / 2.0).max(20.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.add_space(side);
                     flat_label(
                         ui,
                         &trf!("{} kijelölve", "{} selected", count),
@@ -4384,10 +5259,15 @@ impl App {
                     {
                         do_resume = true;
                     }
-                    if button(ui, p, tr!("Célmappa…", "Destination…"), Variant::Outline, true, false)
+                    let dest_label = if self.task_source == TaskSource::QBittorrent {
+                        tr!("Áthelyezés…", "Move…")
+                    } else {
+                        tr!("Célmappa…", "Destination…")
+                    };
+                    if button(ui, p, dest_label, Variant::Outline, true, false)
                         .on_hover_text(tr!(
-                            "A kijelölt feladatok célmappájának módosítása",
-                            "Change the destination folder of the selected tasks"
+                            "A kijelölt feladatok célmappájának módosítása / áthelyezése",
+                            "Change the destination folder / move the selected tasks"
                         ))
                         .clicked()
                     {
@@ -4434,6 +5314,34 @@ impl App {
     }
 
     fn downloads_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.qb_use {
+            ui.horizontal(|ui| {
+                flat_label(
+                    ui,
+                    tr!("Letöltéskezelő:", "Download client:"),
+                    FontId::new(13.0, FontFamily::Proportional),
+                    p.muted_fg,
+                );
+                for (src, label) in [
+                    (TaskSource::DownloadStation, "Download Station"),
+                    (TaskSource::QBittorrent, "qBittorrent"),
+                ] {
+                    let v = if self.task_source == src { Variant::Primary } else { Variant::Ghost };
+                    if button(ui, p, label, v, true, false).clicked() && self.task_source != src {
+                        self.task_source = src;
+                        self.tasks.clear();
+                        self.selected.clear();
+                        self.expanded.clear();
+                        self.exp_tasks.clear();
+                        self.tasks_loaded = false;
+                        let _ = self.tx.send(Cmd::SetSource(src));
+                        let _ = self.tx.send(Cmd::Refresh);
+                        self.last_refresh = Instant::now();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
         // New download
         let mut add_links = false;
         let mut upload_torrents = false;
@@ -4449,19 +5357,29 @@ impl App {
         card(ui, p, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(RichText::new(tr!("Új letöltés", "New download")).font(bold(15.0)).color(p.fg));
-            ui.label(muted(
-                p,
-                tr!(
-                    "Linkek/magnetek vagy torrent fájlok hozzáadása a Download Station-höz.",
-                    "Add links/magnets or torrent files to Download Station."
-                ),
-            ));
+            if self.task_source == TaskSource::QBittorrent {
+                ui.label(muted(
+                    p,
+                    tr!(
+                        "Linkek/magnetek vagy torrent fájlok hozzáadása a qBittorrenthez.",
+                        "Add links/magnets or torrent files to qBittorrent."
+                    ),
+                ));
+            } else {
+                ui.label(muted(
+                    p,
+                    tr!(
+                        "Linkek/magnetek vagy torrent fájlok hozzáadása a Download Station-höz.",
+                        "Add links/magnets or torrent files to Download Station."
+                    ),
+                ));
+            }
             ui.add_space(2.0);
             ui.columns(2, |cols| {
                 // Left column: links and magnets
                 cols[0].spacing_mut().item_spacing.y = 6.0;
                 cols[0].label(RichText::new(tr!("Link / magnet", "Link / magnet")).font(bold(13.0)).color(p.fg));
-                Frame::none()
+                let left_frame_h = Frame::none()
                     .fill(p.faint)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .rounding(Rounding::same(6.0))
@@ -4485,14 +5403,17 @@ impl App {
                         let has_links = !self.links.trim().is_empty();
                         if button(ui, p, tr!("Linkek hozzáadása", "Add links"), Variant::Primary, has_links, false)
                             .on_hover_text(tr!(
-                                "A megadott linkek/magnetek elküldése a Download Station-nek",
-                                "Send the given links/magnets to Download Station"
+                                "A megadott linkek/magnetek elküldése a beállított letöltéskezelőnek",
+                                "Send the given links/magnets to the selected download client"
                             ))
                             .clicked()
                         {
                             add_links = true;
                         }
-                    });
+                    })
+                    .response
+                    .rect
+                    .height();
 
                 // Right column: torrent files
                 cols[1].spacing_mut().item_spacing.y = 6.0;
@@ -4583,15 +5504,22 @@ impl App {
                             }
                         }
                         ui.add_space(4.0);
+                        // Match the left box height so both boxes end on the same line
+                        let right_used = ui.min_rect().height();
+                        let right_target = (left_frame_h - 20.0).max(right_used);
+                        if right_target > right_used {
+                            ui.add_space(right_target - right_used - 34.0);
+                        }
                         if button(ui, p, &up_label, Variant::Primary, has_torrents, false)
                             .on_hover_text(tr!(
-                                "A kiválasztott torrent fájlok hozzáadása a Download Station-höz",
-                                "Add the selected torrent files to Download Station"
+                                "A kiválasztott torrent fájlok hozzáadása a beállított letöltéskezelőhöz",
+                                "Add the selected torrent files to the selected download client"
                             ))
                             .clicked()
                         {
                             upload_torrents = true;
                         }
+                        let _ = right_target;
                     });
             });
             ui.add_space(4.0);
@@ -4607,8 +5535,8 @@ impl App {
                 let dest_resp = ui.add(
                     TextEdit::singleline(&mut self.dest)
                         .hint_text(tr!(
-                            "pl. letoltesek/film – üresen a Download Station alapértelmezett mappája",
-                            "e.g. downloads/movies – leave empty for Download Station's default folder"
+                            "pl. video/filmek – üresen a kliens alapértelmezett mappája",
+                            "e.g. video/movies – leave empty for the client's default folder"
                         ))
                         .desired_width(w)
                         .margin(vec2(10.0, 8.0)),
@@ -4648,18 +5576,29 @@ impl App {
         }
         ui.add_space(8.0);
 
-        // Total transfer speed
-        if self.metrics.get("dl:down").map_or(false, |q| q.len() >= 2) {
+        // Total transfer speed – separate time series/history per download client
+        let (down_key, up_key, client_name) = match self.task_source {
+            TaskSource::DownloadStation => ("dl:ds:down", "dl:ds:up", "Download Station"),
+            TaskSource::QBittorrent => ("dl:qb:down", "dl:qb:up", "qBittorrent"),
+        };
+        if self.metrics.get(down_key).map_or(false, |q| q.len() >= 2) {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr!("Átviteli sebesség", "Transfer speed")).font(bold(15.0)).color(p.fg));
+                flat_label(ui, tr!("Átviteli sebesség", "Transfer speed"), bold(15.0), p.fg);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| range_picker(ui, &mut self.range));
             });
             let ch = Chart::new(
-                tr!("Összes letöltés", "All downloads"),
-                vec![cs(tr!("Letöltés", "Download"), "dl:down", p.ok), cs(tr!("Feltöltés", "Upload"), "dl:up", pal_color(2))],
+                &trf!("Összes letöltés – {}", "All downloads – {}", client_name),
+                vec![
+                    cs(tr!("Letöltés", "Download"), down_key, p.ok),
+                    cs(tr!("Feltöltés", "Upload"), up_key, pal_color(2)),
+                ],
                 f_rate,
             )
-            .sub(tr!("A Download Station összesített sebessége", "Combined Download Station speed"))
+            .sub(&trf!(
+                "A(z) {} összesített átviteli sebessége",
+                "Combined transfer speed of {}",
+                client_name
+            ))
             .height(110.0);
             chart(ui, p, &self.metrics, self.range, &ch);
             ui.add_space(8.0);
@@ -4668,15 +5607,24 @@ impl App {
         // Task list
         let tasks = self.tasks.clone();
         let q = self.search.trim().to_lowercase();
-        let shown: Vec<Task> = tasks
+        let active_filter = self.task_filter;
+        let mut shown: Vec<Task> = tasks
             .iter()
             .filter(|t| {
-                q.is_empty()
+                let text_ok = q.is_empty()
                     || t.title.to_lowercase().contains(&q)
-                    || t.dest.to_lowercase().contains(&q)
+                    || t.dest.to_lowercase().contains(&q);
+                let done = task_is_done_status(&t.status);
+                let filter_ok = match active_filter {
+                    TaskFilter::All => true,
+                    TaskFilter::Done => done,
+                    TaskFilter::Unfinished => !done,
+                };
+                text_ok && filter_ok
             })
             .cloned()
             .collect();
+        sort_tasks(&mut shown, self.task_sort, self.task_sort_desc);
         let any_active = tasks.iter().any(|t| can_pause(&t.status));
         let any_paused = tasks.iter().any(|t| can_resume(&t.status));
         let mut pause_all = false;
@@ -4690,8 +5638,11 @@ impl App {
         let mut select_finished = false;
         let mut select_unfinished = false;
         let mut select_all = false;
-        let any_finished = shown.iter().any(|t| t.status == "finished");
-        let any_unfinished = shown.iter().any(|t| t.status != "finished");
+        let mut toggle_select_all = false;
+        let mut new_filter: Option<TaskFilter> = None;
+        let all_selected = !shown.is_empty() && shown.iter().all(|t| self.selected.contains(&t.id));
+        let any_finished = shown.iter().any(|t| task_is_done_status(&t.status));
+        let any_unfinished = shown.iter().any(|t| !task_is_done_status(&t.status));
         let loaded = self.tasks_loaded;
 
         card(ui, p, 0.0, |ui| {
@@ -4700,8 +5651,8 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_min_height(34.0);
-                    ui.label(RichText::new(tr!("Feladatok", "Tasks")).font(bold(15.0)).color(p.fg));
-                    ui.add_space(6.0);
+                    flat_label(ui, tr!("Feladatok", "Tasks"), bold(15.0), p.fg);
+                    ui.add_space(2.0);
                     ui.add(
                         TextEdit::singleline(&mut self.search)
                             .hint_text(tr!("Keresés a letöltések között…", "Search downloads…"))
@@ -4718,6 +5669,20 @@ impl App {
                         if button(ui, p, tr!("Összes szüneteltetése", "Pause all"), Variant::Ghost, any_active, false).on_hover_text(tr!("Az összes aktív letöltés szüneteltetése", "Pause all active downloads")).clicked() {
                             pause_all = true;
                         }
+                        let sel_label = if all_selected {
+                            tr!("Kijelölés törlése", "Clear selection")
+                        } else {
+                            tr!("Összes kijelölése", "Select all")
+                        };
+                        if button(ui, p, sel_label, Variant::Ghost, !shown.is_empty(), false)
+                            .on_hover_text(tr!(
+                                "Az összes látható letöltés kijelölése vagy a kijelölés törlése",
+                                "Select all visible downloads or clear the selection"
+                            ))
+                            .clicked()
+                        {
+                            toggle_select_all = true;
+                        }
                     });
                 });
             });
@@ -4726,10 +5691,76 @@ impl App {
                 .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
             ui.add_space(1.0);
 
+            if !tasks.is_empty() {
+                Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        flat_label(
+                            ui,
+                            tr!("Mutatás:", "Show:"),
+                            FontId::new(13.0, FontFamily::Proportional),
+                            p.muted_fg,
+                        );
+                        for (f, label) in [
+                            (TaskFilter::All, tr!("Mind", "All")),
+                            (TaskFilter::Done, tr!("Kész", "Done")),
+                            (TaskFilter::Unfinished, tr!("Nem kész", "Unfinished")),
+                        ] {
+                            let v = if self.task_filter == f { Variant::Primary } else { Variant::Ghost };
+                            if button(ui, p, label, v, true, false).clicked() {
+                                new_filter = Some(f);
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let arrow = if self.task_sort_desc { "↓" } else { "↑" };
+                            if button(ui, p, arrow, Variant::Ghost, true, false)
+                                .on_hover_text(if self.task_sort_desc {
+                                    tr!("Csökkenő sorrend – kattints a növekvőhöz", "Descending – click for ascending")
+                                } else {
+                                    tr!("Növekvő sorrend – kattints a csökkenőhöz", "Ascending – click for descending")
+                                })
+                                .clicked()
+                            {
+                                self.task_sort_desc = !self.task_sort_desc;
+                            }
+                            let mut sort_sel = self.task_sort;
+                            ui.scope(|ui| {
+                                // Match the 34 px height of the custom buttons and labels.
+                                ui.spacing_mut().interact_size.y = 34.0;
+                                ui.spacing_mut().button_padding = vec2(12.0, 8.0);
+                                ui.style_mut().text_styles.insert(egui::TextStyle::Button, bold(13.5));
+                                egui::ComboBox::from_id_source("task_sort")
+                                    .selected_text(sort_sel.label())
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for sort in TaskSort::ALL {
+                                            ui.selectable_value(&mut sort_sel, sort, sort.label());
+                                        }
+                                    });
+                            });
+                            if sort_sel != self.task_sort {
+                                self.task_sort = sort_sel;
+                                self.task_sort_desc = sort_sel.default_desc();
+                            }
+                            flat_label(
+                                ui,
+                                tr!("Rendezés:", "Sort:"),
+                                FontId::new(13.0, FontFamily::Proportional),
+                                p.muted_fg,
+                            );
+                        });
+                    });
+                });
+                let r = ui.available_rect_before_wrap();
+                ui.painter()
+                    .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, p.border));
+                ui.add_space(1.0);
+            }
+
             if !tasks.is_empty() && self.selected.is_empty() {
                 Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         flat_label(
                             ui,
                             tr!("Kijelölés:", "Select:"),
@@ -4793,10 +5824,15 @@ impl App {
                             }
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if button(ui, p, tr!("Célmappa módosítása…", "Change destination…"), Variant::Outline, true, false)
+                                let dest_label = if self.task_source == TaskSource::QBittorrent {
+                                    tr!("Áthelyezés…", "Move…")
+                                } else {
+                                    tr!("Célmappa módosítása…", "Change destination…")
+                                };
+                                if button(ui, p, dest_label, Variant::Outline, true, false)
                                     .on_hover_text(tr!(
-                                        "A feladat célmappájának átírása (pl. ha áthelyezted a fájlokat)",
-                                        "Change the task's destination folder (e.g. if you moved the files)"
+                                        "A feladat célmappájának átírása / áthelyezése (pl. ha áthelyezted a fájlokat)",
+                                        "Change the task's destination folder / move it (e.g. if you moved the files)"
                                     ))
                                     .clicked()
                                 {
@@ -4806,31 +5842,31 @@ impl App {
                                         value: t.dest.clone(),
                                     });
                                 }
-                                if t.status == "error" {
-                                    if button(ui, p, tr!("Befejezettnek jelölése", "Mark as finished"), Variant::Outline, true, false)
-                                        .on_hover_text(tr!(
-                                            "A hibás feladat lezárása anélkül, hogy az eredeti fájlneveket vissza kellene állítani",
-                                            "Close the errored task without restoring the original file names"
-                                        ))
-                                        .clicked()
-                                    {
-                                        complete_ids.push(t.id.clone());
+                                if t.status == "error" && self.task_source == TaskSource::DownloadStation {
+                                        if button(ui, p, tr!("Befejezettnek jelölése", "Mark as finished"), Variant::Outline, true, false)
+                                            .on_hover_text(tr!(
+                                                "A hibás feladat lezárása anélkül, hogy az eredeti fájlneveket vissza kellene állítani",
+                                                "Close the errored task without restoring the original file names"
+                                            ))
+                                            .clicked()
+                                        {
+                                            complete_ids.push(t.id.clone());
+                                        }
+                                        if button(ui, p, tr!("Törlés (fájlok megtartása)", "Delete (keep files)"), Variant::Outline, true, false)
+                                            .on_hover_text(tr!(
+                                                "A feladat eltávolítása a Download Stationből, a fájlok a NAS-on maradnak",
+                                                "Remove the task from Download Station; the files stay on the NAS"
+                                            ))
+                                            .clicked()
+                                        {
+                                            delete_keep_req = Some(DeleteReq {
+                                                ids: vec![t.id.clone()],
+                                                title: t.title.clone(),
+                                                file_ids: Vec::new(),
+                                                files: false,
+                                            });
+                                        }
                                     }
-                                    if button(ui, p, tr!("Törlés (fájlok megtartása)", "Delete (keep files)"), Variant::Outline, true, false)
-                                        .on_hover_text(tr!(
-                                            "A feladat eltávolítása a Download Stationből, a fájlok a NAS-on maradnak",
-                                            "Remove the task from Download Station; the files stay on the NAS"
-                                        ))
-                                        .clicked()
-                                    {
-                                        delete_keep_req = Some(DeleteReq {
-                                            ids: vec![t.id.clone()],
-                                            title: t.title.clone(),
-                                            file_ids: Vec::new(),
-                                            files: false,
-                                        });
-                                    }
-                                }
                             });
                             if t.status != "finished" {
                                 ui.add_space(10.0);
@@ -4891,21 +5927,36 @@ impl App {
         }
         if select_finished {
             for t in &shown {
-                if t.status == "finished" {
+                if task_is_done_status(&t.status) {
                     self.selected.insert(t.id.clone());
                 }
             }
         }
         if select_unfinished {
             for t in &shown {
-                if t.status != "finished" {
+                if !task_is_done_status(&t.status) {
                     self.selected.insert(t.id.clone());
                 }
+            }
+        }
+        if let Some(f) = new_filter {
+            if self.task_filter != f {
+                self.task_filter = f;
+                self.selected.clear();
             }
         }
         if select_all {
             for t in &shown {
                 self.selected.insert(t.id.clone());
+            }
+        }
+        if toggle_select_all {
+            if all_selected {
+                self.selected.clear();
+            } else {
+                for t in &shown {
+                    self.selected.insert(t.id.clone());
+                }
             }
         }
         if let Some((i, a)) = row_act {
@@ -4972,6 +6023,7 @@ impl App {
             command,
             sudo,
             quiet,
+            stdin_data: None,
         }
     }
 
@@ -4999,6 +6051,20 @@ impl App {
         self.ssh_running = true;
         self.ssh_log.push_str(&format!("\n$ {}{}\n", if sudo { "sudo " } else { "" }, command));
         let job = self.ssh_job(command.to_string(), sudo, false);
+        let _ = self.tx.send(Cmd::Ssh(job));
+    }
+
+    fn start_ssh_install(&mut self, command: &str, script: &str) {
+        if self.ssh_running {
+            return;
+        }
+        self.ssh_kind = SshKind::Custom;
+        self.ssh_run_out.clear();
+        self.ssh_summary = None;
+        self.ssh_running = true;
+        self.ssh_log.push_str(&format!("\n$ sudo {}\n", command));
+        let mut job = self.ssh_job(command.to_string(), true, false);
+        job.stdin_data = Some(script.to_string());
         let _ = self.tx.send(Cmd::Ssh(job));
     }
 
@@ -5291,7 +6357,60 @@ impl App {
     fn maintenance_ui(&mut self, ui: &mut Ui, p: &Pal) {
         let mut run: Option<(String, bool)> = None;
         let mut ask_upgrade = false;
+        let mut install_jellyfin = false;
+        let mut run_jellyfin = false;
         let busy = self.ssh_running;
+        card(ui, p, 16.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(tr!("Jellyfin metaadatok", "Jellyfin metadata")).font(bold(15.0)).color(p.fg));
+            ui.label(muted(
+                p,
+                tr!(
+                    "A SynoDash-be épített fix_series_metadata.py script telepíthető a NAS-ra és innen futtatható (SSH + sudo, DSM fiókkal). A megadott mappában legyenek a FILMEK és SOROZATOK könyvtárak.",
+                    "The fix_series_metadata.py script bundled with SynoDash can be installed to the NAS and run from here (SSH + sudo with your DSM account). The given folder must contain the FILMEK and SOROZATOK folders."
+                ),
+            ));
+            ui.add_space(4.0);
+            field(
+                ui,
+                p,
+                tr!("Jellyfin könyvtár a NAS-on", "Jellyfin folder on the NAS"),
+                &mut self.jellyfin_dir,
+                "/volume1/video/jellyfin",
+                false,
+            );
+            ui.add_space(6.0);
+            field(
+                ui,
+                p,
+                tr!("Jellyfin config útvonal (opcionális)", "Jellyfin config path (optional)"),
+                &mut self.jellyfin_config,
+                "/root/.config/jellyfin_metadata.json",
+                false,
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, p, tr!("Script telepítése a NAS-ra", "Install script to NAS"), Variant::Outline, !busy, false)
+                    .on_hover_text(tr!(
+                        "A beépített fix_series_metadata.py felmásolása a megadott Jellyfin könyvtárba (a meglévő változat mentése .bak_pre_install néven)",
+                        "Copy the bundled fix_series_metadata.py into the given Jellyfin folder (existing version saved as .bak_pre_install)"
+                    ))
+                    .clicked()
+                {
+                    install_jellyfin = true;
+                }
+                if button(ui, p, tr!("Jellyfin frissítés futtatása", "Run Jellyfin update"), Variant::Primary, !busy, false)
+                    .on_hover_text(tr!(
+                        "A telepített script futtatása: --apply --nfo --images --only-new (majd Jellyfin Library/Refresh)",
+                        "Run the installed script: --apply --nfo --images --only-new (then Jellyfin Library/Refresh)"
+                    ))
+                    .clicked()
+                {
+                    run_jellyfin = true;
+                }
+            });
+        });
+        ui.add_space(8.0);
         card(ui, p, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(RichText::new(tr!("Frissítés SSH-n keresztül", "Update over SSH")).font(bold(15.0)).color(p.fg));
@@ -5324,7 +6443,12 @@ impl App {
                     .on_hover_text(tr!("A parancs rendszergazdai joggal fut (a DSM-jelszavaddal)", "The command runs with administrator rights (using your DSM password)"));
                 let has = !self.ssh_cmd.trim().is_empty();
                 if button(ui, p, tr!("Futtatás", "Run"), Variant::Primary, has && !busy, false).on_hover_text(tr!("Az egyéni parancs futtatása a NAS-on SSH-n keresztül", "Run the custom command on the NAS over SSH")).clicked() {
-                    run = Some((self.ssh_cmd.trim().to_string(), self.ssh_sudo));
+                    let cmd = self.ssh_cmd.trim().to_string();
+                    if self.cfg.ssh_cmd != cmd {
+                        self.cfg.ssh_cmd = cmd.clone();
+                        save_config(&self.cfg);
+                    }
+                    run = Some((cmd, self.ssh_sudo));
                 }
             });
             if busy {
@@ -5353,6 +6477,46 @@ impl App {
         });
         if ask_upgrade {
             self.confirm_upgrade = true;
+        }
+        if install_jellyfin && !busy {
+            self.cfg.jellyfin_dir = self.jellyfin_dir.trim().trim_end_matches('/').to_string();
+            self.cfg.jellyfin_config = self.jellyfin_config.trim().to_string();
+            save_config(&self.cfg);
+            if self.cfg.jellyfin_dir.is_empty() {
+                self.error(tr!(
+                    "Add meg a Jellyfin könyvtárat a NAS-on.",
+                    "Enter the Jellyfin folder on the NAS."
+                ));
+            } else {
+                let script_path = format!("{}/fix_series_metadata.py", self.cfg.jellyfin_dir);
+                let cmd = format!(
+                    "sh -c 'p=\"$1\"; d=$(dirname \"$p\"); mkdir -p \"$d\"; if [ -f \"$p\" ]; then cp -p \"$p\" \"$p.bak_pre_install\"; fi; cat > \"$p\"; chmod 755 \"$p\"; echo \"Installed: $p\"' sh {}",
+                    sh_single_quote(&script_path)
+                );
+                self.start_ssh_install(&cmd, JELLYFIN_SCRIPT);
+            }
+        }
+        if run_jellyfin && !busy {
+            self.cfg.jellyfin_dir = self.jellyfin_dir.trim().trim_end_matches('/').to_string();
+            self.cfg.jellyfin_config = self.jellyfin_config.trim().to_string();
+            save_config(&self.cfg);
+            if self.cfg.jellyfin_dir.is_empty() {
+                self.error(tr!(
+                    "Add meg a Jellyfin könyvtárat a NAS-on.",
+                    "Enter the Jellyfin folder on the NAS."
+                ));
+            } else {
+                let script_path = format!("{}/fix_series_metadata.py", self.cfg.jellyfin_dir);
+                let mut cmd = format!(
+                    "python3 {} --apply --nfo --images --only-new",
+                    sh_single_quote(&script_path)
+                );
+                if !self.cfg.jellyfin_config.is_empty() {
+                    cmd.push_str(" --jellyfin-config ");
+                    cmd.push_str(&sh_single_quote(&self.cfg.jellyfin_config));
+                }
+                self.start_ssh(&cmd, true);
+            }
         }
         if let Some((c, sudo)) = run {
             self.start_ssh(&c, sudo);
@@ -5577,7 +6741,7 @@ impl App {
             ui.add(egui::Label::new(muted(p, format!("„{}”", req.title))).wrap(true));
             ui.add_space(6.0);
             ui.radio_value(&mut req.files, false, RichText::new(tr!("Csak a feladat", "Task only")).size(14.0));
-            ui.add(egui::Label::new(muted(p, tr!("Eltűnik a Download Station listájából, a letöltött fájlok a NAS-on maradnak.", "It disappears from the Download Station list; downloaded files stay on the NAS."))).wrap(true));
+            ui.add(egui::Label::new(muted(p, tr!("Eltűnik a letöltéskezelő listájából, a letöltött fájlok a NAS-on maradnak.", "It disappears from the download client list; downloaded files stay on the NAS."))).wrap(true));
             ui.add_space(4.0);
             if can_delete_files {
                 ui.radio_value(&mut req.files, true, RichText::new(tr!("A feladat és a letöltött fájlok", "The task and downloaded files")).size(14.0));
@@ -5769,10 +6933,15 @@ impl Metrics {
         };
         let now = Instant::now();
         let now_wall = chrono::Local::now();
-        for (key, mut samples) in file.series {
-            if key.starts_with("t:") || samples.is_empty() {
+        for (orig_key, mut samples) in file.series {
+            if orig_key.starts_with("t:") || samples.is_empty() {
                 continue;
             }
+            // Old shared transfer series cannot be attributed to a client; drop them.
+            let key = match orig_key.as_str() {
+                "dl:down" | "dl:up" => continue,
+                _ => orig_key,
+            };
             samples.sort_by_key(|x| x.0);
             let mut q = VecDeque::new();
             for (ts, v) in samples {
@@ -6764,6 +7933,41 @@ mod tests {
         assert_eq!(fmt_ts(0), "–");
         assert!(!fmt_ts(1781000000).contains('–'));
         assert_ne!(task_eta(t), tr!("Nem áll rendelkezésre", "Not available"));
+        assert_eq!(t.eta, -1);
+        assert_eq!(task_eta_secs(t), Some((123456 - 1000) / 100));
+        let mut a = (*t).clone();
+        let mut b = (*t).clone();
+        a.eta = 9999;
+        b.eta = 60;
+        assert_eq!(task_eta_secs(&b), Some(60));
+        a.title = "b.mkv".into();
+        b.title = "a.mkv".into();
+        a.size = 50;
+        b.size = 100;
+        let mut list = vec![a, b];
+        sort_tasks(&mut list, TaskSort::Name, false);
+        assert_eq!(list[0].title, "a.mkv");
+        sort_tasks(&mut list, TaskSort::Size, true);
+        assert_eq!(list[0].size, 100);
+        sort_tasks(&mut list, TaskSort::Eta, false);
+        assert_eq!(task_eta_secs(&list[0]), Some(60));
+    }
+
+    #[test]
+    fn config_json_omits_did() {
+        let cfg = Config {
+            host: "192.0.2.10:5000".into(),
+            user: "demo".into(),
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(!s.contains("\"did\""));
+        let parsed: Config = serde_json::from_str(
+            r#"{"host":"192.0.2.10:5000","user":"demo","did":"legacy-token"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.host, "192.0.2.10:5000");
+        assert_eq!(parsed.user, "demo");
     }
 
     #[test]
@@ -6772,15 +7976,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut m = Metrics::default();
         m.begin();
-        m.put("dl:down", 1234.0);
-        m.put("dl:up", 56.0);
+        m.put("dl:qb:down", 1234.0);
+        m.put("dl:qb:up", 56.0);
         m.put("t:dbid_1:down", 999.0);
         m.gc();
         m.save_history_to(&path);
         let mut loaded = Metrics::default();
         loaded.load_history_from(&path);
-        assert!(loaded.get("dl:down").is_some());
-        assert!(loaded.get("dl:up").is_some());
+        assert!(loaded.get("dl:qb:down").is_some());
+        assert!(loaded.get("dl:qb:up").is_some());
         assert!(loaded.get("t:dbid_1:down").is_none());
         let _ = std::fs::remove_file(&path);
     }
@@ -6824,6 +8028,7 @@ mod tests {
             username: "demo".into(),
             create_time: 1781000000,
             completed_time: 1781000600,
+            eta: -1,
             uploaded: 500,
             files: vec![
                 TaskFile { filename: "movie.mkv".into(), size: 123456, downloaded: 123456 },
@@ -6960,6 +8165,95 @@ mod tests {
         let body_s = String::from_utf8_lossy(&reqs[1].1);
         assert!(body_s.contains("name=\"api\"\r\n\r\nSYNO.DownloadStation.Task"), "body: {}", body_s);
         assert!(body_s.contains("name=\"file\"; filename=\"movie.torrent\""), "body: {}", body_s);
+    }
+
+    #[test]
+    fn qb_path_and_status_mapping() {
+        assert_eq!(qb_savepath("video/movies").as_deref(), Some("/volume1/video/movies"));
+        assert_eq!(qb_savepath("/video/series").as_deref(), Some("/volume1/video/series"));
+        assert_eq!(qb_savepath("/volume1/homes/user/Downloads").as_deref(), Some("/volume1/homes/user/Downloads"));
+        assert_eq!(qb_savepath(""), None);
+        assert_eq!(qb_dest_from_save_path("/volume1/video/a"), "video/a");
+        assert_eq!(qb_dest_from_save_path("/volume1/homes/user/Downloads"), "homes/user/Downloads");
+        assert_eq!(qb_dest_from_save_path("/volume1"), "");
+        assert_eq!(qb_status("stalledUP"), "seeding");
+        assert_eq!(qb_status("pausedUP"), "paused");
+        assert_eq!(qb_status("downloading"), "downloading");
+        assert_eq!(qb_status("queuedDL"), "waiting");
+        assert_eq!(qb_status("missingFiles"), "error");
+    }
+
+    #[test]
+    fn qb_client_login_and_list_use_sid_cookie() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let resp = if i == 0 {
+                    let body = "Ok.";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: QBT_SID_8080=sid123; path=/\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if i == 1 {
+                    let body = r#"[{"hash":"abc","name":"Movie","state":"stalledUP","size":1000,"amount_left":0,"dlspeed":0,"upspeed":50,"uploaded":500,"save_path":"/volume1/video/movies","added_on":1700000000,"completion_on":1700000100,"magnet_uri":"magnet:?xt=abc"}]"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if i == 2 {
+                    let body = r#"[{"name":"Movie (2020)/movie.mkv","size":1000,"progress":1.0}]"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"[{"url":"http://tracker.example/announce","status":2,"num_seeds":5,"num_peers":7},{"url":"** [DHT] **","status":0}]"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                reqs.push(req);
+            }
+            reqs
+        });
+        let creds = QbCreds {
+            enabled: true,
+            url: format!("http://{}", addr),
+            user: "admin".into(),
+            pass: "pw".into(),
+            insecure: false,
+        };
+        let mut c = QbClient::login(&creds).unwrap();
+        let tasks = c.list().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "Movie");
+        assert_eq!(tasks[0].status, "seeding");
+        assert_eq!(tasks[0].kind, "bt");
+        assert_eq!(tasks[0].downloaded, 1000);
+        assert_eq!(tasks[0].dest, "video/movies");
+        assert_eq!(tasks[0].files.len(), 1);
+        assert_eq!(tasks[0].files[0].filename, "Movie (2020)/movie.mkv");
+        assert_eq!(tasks[0].trackers.len(), 1);
+        assert_eq!(tasks[0].trackers[0].status, "success");
+        assert_eq!(tasks[0].trackers[0].seeds, 5);
+        assert_eq!(tasks[0].trackers[0].peers, 7);
+        let reqs = handle.join().unwrap();
+        assert!(reqs[0].0.lines().next().unwrap().contains("/api/v2/auth/login"));
+        assert!(reqs[1].0.to_ascii_lowercase().contains("cookie: qbt_sid_8080=sid123"));
+        assert!(reqs[1].0.lines().next().unwrap().contains("/api/v2/torrents/info"));
+        assert!(reqs[2].0.lines().next().unwrap().contains("/api/v2/torrents/files?hash=abc"));
+        assert!(reqs[3].0.lines().next().unwrap().contains("/api/v2/torrents/trackers?hash=abc"));
     }
 
     #[test]

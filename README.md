@@ -62,12 +62,14 @@ The UI is built with Rust and [egui/eframe], works on Windows, Linux and macOS, 
 
 ## Features
 
-- **Download management** — add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks, pause / resume / stop, delete tasks with or without their files, open downloaded files directly from the task's file list, and multi-select tasks for batch actions.
+- **Download management** - add links and magnet URIs, upload `.torrent` files (file picker or drag and drop), list tasks with filtering (All / Done / Unfinished) and sorting (added, name, size, downloaded, completed, progress, speed, time left), pause / resume / stop, delete tasks with or without their files, move selected tasks (batch destination change), open downloaded files directly from the task's file list, and multi-select tasks for batch actions. Works with **Download Station** by default, or with **qBittorrent** (Web API) when enabled in Settings.
+- **qBittorrent mode** - enter the qBittorrent WebUI URL, username and password in Settings (the password is stored in the Windows Credential Manager, not `config.json`). Destinations are mapped to `/volume1/<share>/...` paths for the qBittorrent container; the NAS path mapping must match the container volumes. Download Station and qBittorrent keep separate transfer-speed statistics/history (`dl:ds:*` / `dl:qb:*` keys in `history.json`).
 - **Notifications and tray icon** — a desktop notification appears with the name of each finished download, and the Windows system tray icon shows active download counts/speeds plus quick show / pause all / resume all / quit actions. Closing the window keeps SynoDash running in the tray; use the tray's **Quit** action to exit.
-- **Live progress and task details** — per-task size, download/upload speed and status; expand any task to see its destination folder, username, source URL, creation / completion times, estimated time left, torrent files and tracker statuses. The last hour of chart history is saved to `history.json` and restored on the next launch.
+- **Live progress and task details** — each task row shows the title with action buttons, aligned status / size / speed / time-left (or completed time) columns, a progress bar and the added date, so you can scan the list without expanding; expand any task to see its destination folder, username, source URL, torrent files and tracker statuses. The last hour of chart history is saved to `history.json` and restored on the next launch.
 - **Destination management** — the destination folder for new downloads is remembered in `config.json`; existing tasks (one or several) can have their destination changed from the task details or the multi-select bar, with the graphical NAS folder picker.
 - **NAS dashboard** — load, memory, network, disk and temperature history charts, volumes, disks, Docker containers and S.M.A.R.T. data.
-- **DSM maintenance** — DSM update check / download / install, package upgrades, container actions and custom SSH commands.
+- **DSM maintenance** - DSM update check / download / install, package upgrades, container actions and custom SSH commands (the last custom command is remembered in `config.json`).
+- **Jellyfin metadata** - the Maintenance tab can install the bundled `fix_series_metadata.py` (renames movies/series to Jellyfin names, creates NFO/images, and updates qBittorrent via its APIs while seeding) into a configured NAS library folder and run it there with `--apply --nfo --images --only-new`.
 - **2-step verification support** — a device token is stored after the first sign-in, so you do not need to enter a code every time.
 - **Native theme** — light and dark shadcn-style UI.
 - **English / Hungarian** UI, switchable at runtime.
@@ -174,7 +176,7 @@ cargo run --release
 
 ## Configuration
 
-SynoDash stores only non-secret settings (address, username, language, theme, device token, SSH port, host-key fingerprint and the last destination folder) in `config.json`, plus the last hour of chart history in `history.json` next to it:
+SynoDash stores only non-secret settings (address, username, language, theme, SSH port, host-key fingerprint, the last destination folder and the optional qBittorrent WebUI URL/username) in `config.json`, plus the last hour of chart history in `history.json` next to it:
 
 | Platform | Config file |
 |---|---|
@@ -182,7 +184,7 @@ SynoDash stores only non-secret settings (address, username, language, theme, de
 | macOS | `~/Library/Application Support/synodash/config.json` |
 | Linux | `$XDG_CONFIG_HOME/synodash/config.json` (or `~/.config/synodash/config.json`) |
 
-With **Remember me** ticked on Windows, the password is stored in the Windows Credential Manager, not in `config.json`. Password persistence is not implemented on macOS/Linux yet; the password is not saved there.
+With **Remember me** ticked on Windows, the password is stored in the Windows Credential Manager, not in `config.json`. The 2-step verification device token (if the NAS issued one) is also stored in the Windows Credential Manager; a legacy `did` field in an existing `config.json` is migrated automatically on startup. Secret persistence is not implemented on macOS/Linux yet; passwords and device tokens are not saved there.
 
 ### Opening folders
 

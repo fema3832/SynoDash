@@ -4,31 +4,41 @@
 - Rust 2021 + eframe/egui 0.27.2 (wgpu/DX12 on Windows, wgpu on Linux/macOS), reqwest blocking, ssh2, serde_json, rfd.
 - Build: `cargo build --locked`
 - Test: `cargo test --locked`
-- Release: `cargo build --release --locked` (may fail if `target\release\synodash.exe` is running; quit from tray or close it first).
+- Release: `cargo build --release --locked` (close running `synodash.exe` first; tray-only exit should be fixed, otherwise kill process).
 - Main code: `src/main.rs` (monolithic; module split still planned).
+- Embedded Jellyfin script: `assets/jellyfin/fix_series_metadata.py` (`include_str!`, part of the build).
 
 ## Architecture (short)
-- Worker thread handles Synology Web API calls + SSH over mpsc channels with `Cmd` / `Event`.
+- Worker thread handles Synology Web API / qBittorrent API / SSH over mpsc channels with `Cmd` / `Event`.
 - UI state lives in `App` in `src/main.rs`; config in `%APPDATA%\synodash\config.json`; chart history in `history.json` next to it.
-- Windows tray icon (`tray-icon`) keeps app alive after window close; tray Quit exits. Non-Windows uses a stub.
+- Windows tray icon (`tray-icon`) hides the window on close. **Important:** while the egui viewport is hidden (`ViewportCommand::Visible(false)`), eframe stops calling `App::update`, so tray events cannot be polled there. Tray thread handles native Win32 `ShowWindow`/`SetForegroundWindow` for Show and direct `std::process::exit(0)` for Quit; it still sends `Action::Show` so the next update resets `hidden=false`.
+- Download clients use separate speed-history keys: `dl:ds:down/up` (Download Station) and `dl:qb:down/up` (qBittorrent); legacy shared `dl:down/up` keys are dropped on load.
 
 ## Decisions & pitfalls
-- Torrent file upload uses `SYNO.DownloadStation2.Task` v2 on `entry.cgi` (multipart with file part named `torrent`); old v1 API is fallback.
+- Torrent file upload uses `SYNO.DownloadStation2.Task` v2 on `entry.cgi` (multipart, file part named `torrent`); old v1 API is fallback.
 - File Station folder browsing uses `SYNO.FileStation.List` v2 on `entry.cgi`.
-- Changing task destination tries `SYNO.DownloadStation.Task` `edit` with version 3, then 2, then 1.
-- Background polling runs slower (10 s) when unfocused so tray status/notifications still work; periodic metrics save every 15 s.
+- Changing DS task destination tries `SYNO.DownloadStation.Task` `edit` with version 3, then 2, then 1.
+- qBittorrent 5.3 Web API 2.16: `login` sets cookie `QBT_SID_<port>` (store full `name=value` pair); `torrents/add` uses `seedMode=true` instead of removed `skip_checking`; `torrents/setLocation` for batch move; states `stalledUP` etc mapped in `qb_status` (stalledUP→seeding, stalledDL→downloading, stopped*/paused*→paused).
 - Do not use `ctx.request_repaint_after` in this egui 0.27 setup for timers; a 1 s tick thread wakes the UI instead.
 - Release artifact names in `README.md`, workflow and release body must stay in sync.
+- Homelab/infrastructure details (NAS/Debian/Proxmox, auto subdomain sync, credentials locations) are kept outside this repo. Do not add NAS-specific paths/secrets or `docker/` configs back into SynoDash.
 
-## Done (2026-12-26)
-- Saved last destination folder in `config.json`; destination picker remembers last/opened folder and validates typed path with fallback notice.
-- Added graphical destination folder picker; link/magnet + Add links boxed like torrent panel; torrent button renamed "Torrentek hozzáadása" / "Add torrents".
-- Added edit destination for one task (expanded details) or selected tasks (selection bar).
-- Persisted chart/metrics history to `history.json` (last hour, excluding per-task ephemeral series) with load on startup and unit test roundtrip.
-- Added QoL: Enter submits login from any login field; Ctrl+Enter adds links; localized hint fix.
-- Added Download Station `status_extra.error_detail` parsing/localized reason display; error tasks can be marked finished (`SYNO.DownloadStation2.Task.Complete`) or deleted keeping files.
-- Note: renamed/moved torrent files cannot seed unless original paths/names are restored (or hardlinked); changing destination alone does not fix that.
+## Done (2026-12-27)
+- Saved last destination folder; graphical destination picker with remembered path and typed-path validation.
+- Multi-select batch actions, selection bar, select all/clear; DS task error reason parsing/localized display; mark finished (`SYNO.DownloadStation2.Task.Complete`) or delete keeping files.
+- Metrics history saved to `history.json` (last hour; ephemeral per-task series excluded), roundtrip test.
+- qBittorrent integration: Settings (checkbox, WebUI URL, username, password in Windows Credential Manager), worker `Cmd::SetQb`, `QbClient` (login SID cookie, torrents/info, files, trackers, add form/multipart, start/stop with resume/pause fallback, delete, setLocation), client tabs Download Station / qBittorrent (`TaskSource`, `Cmd::SetSource`).
+- Jellyfin metadata integration: generic embedded `assets/jellyfin/fix_series_metadata.py`; Maintenance tab card installs script to NAS over SSH stdin (backup `.bak_pre_install`, chmod 755) and runs `--apply --nfo --images --only-new [--jellyfin-config ...]` with sudo; `SshJob.stdin_data` writes after password + EOF.
+- Task filtering (`TaskFilter`: All/Done/Unfinished; seeding counts as done) and sorting (`TaskSort`: Added, Name, Size, Downloaded, Completed, Progress, Speed, Time left; ascending/descending toggle; default Added descending).
+- Task rows redesigned: 112 px rows; title + action icons on top line (right aligned); second line fixed columns badge / size / speed / ETA or Completed (right aligned); progress bar + %; bottom muted `Hozzáadva: …`; detail labels Hozzáadva/Befejezve; qB `eta` in `Task.eta` with size/speed fallback.
+- UI alignment polish: "Mutatás" filters left and "Rendezés" combo (34px styled ComboBox) + direction arrow right-aligned; `flat_label` used for "Letöltéskezelő:" and "Feladatok"; selection row unwrapped; "Új letöltés" left/right boxes equal height with aligned primary buttons; selection bar aligned.
+- Separate per-client transfer statistics chart (`Összes letöltés – qBittorrent/Download Station`) with client-specific keys/title/subtitle; verified switching clients shows separate history.
+- Tray fix: "Kilépés/Quit" exits directly (previously hidden viewport never processed the queued action); "Show" uses native Win32 `ShowWindow`/`BringWindowToTop`/`SetForegroundWindow` from the tray thread then wakes egui. Tests 16/16 pass; release build/relaunch done.
+- 2026-12-27 (deployment side, no SynoDash code change): qBittorrent WebUI can be exposed behind a reverse proxy; keep credentials in Windows Credential Manager; container hardening (`no-new-privileges`, `cap_drop: ALL`, narrowed volumes, memory limit) is recommended.
+- README updated for features (filtering, sorting, per-client stats, added/ETA/completed in rows). Local homelab files are kept outside this repo.
 
 ## Next steps
-- Release build after closing running `synodash.exe`; verify GitHub Actions Windows/Linux/macOS build.
-- Consider longer/more history ranges if requested.
+- Verify GitHub Actions Windows/Linux/macOS build on next release.
+- Optional: remove dead-code warning for unused `Action::Quit` variant after tray direct-exit change.
+- Consider longer/more history ranges if requested; possible module split of `src/main.rs`.
+- Offline/hidden tray polling: currently background polling pauses while viewport hidden (eframe skips updates); revisit if tray notifications while hidden are required.
