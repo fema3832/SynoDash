@@ -42,6 +42,8 @@
 - `Kijelölés:` row stays visible while tasks are selected; `Kész` / `Nem kész` / `Mind` presets toggle: clicking the exact active preset again clears the selection (`toggle_selection_preset` + `selection_matches` + test).
 - Task row metrics: progress summary (`1.2 GB / 4.0 GB · 2.8 GB left` while active, total size when done), popularity, ratio, uploaded amount on the collapsed row; ETA hidden for done tasks in row and detail; qBittorrent `ratio`/`popularity` parsed (with fallbacks), Download Station ratio computed and popularity from ratio/active time; tests for formatting/status mapping.
 
+- Single instance (Windows, 2027-01-01): named mutex `Local\SynoDashSingleInstance` acquired in `main`; a second launch finds the existing `SynoDash` window (retries up to 3 s), restores it from hidden/tray/minimized state and exits. Tray Show / left-click reuse `single_instance::focus_existing`. Responsive task row layout avoids speed/ETA overlap at the 680 px minimum width; Download Station popularity requires >= 1 h task age.
+
 ## Next steps
 - Verify GitHub Actions Windows/Linux/macOS build on next release.
 - Optional: remove dead-code warning for unused `Action::Quit` variant after tray direct-exit change.

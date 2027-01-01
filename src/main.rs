@@ -210,34 +210,6 @@ mod tray {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-        /// Bring the main window back from the tray. Uses Win32 directly because the egui update
-        /// loop is not guaranteed to run while the viewport is hidden.
-        fn show_main_window() {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "user32")]
-            extern "system" {
-                fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
-                fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
-                fn SetForegroundWindow(hwnd: isize) -> i32;
-                fn BringWindowToTop(hwnd: isize) -> i32;
-                fn IsIconic(hwnd: isize) -> i32;
-            }
-            let title: Vec<u16> = std::ffi::OsStr::new("SynoDash")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            unsafe {
-                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-                if hwnd != 0 {
-                    // SW_RESTORE if minimized, otherwise SW_SHOW
-                    let cmd = if IsIconic(hwnd) != 0 { 9 } else { 5 };
-                    ShowWindow(hwnd, cmd);
-                    BringWindowToTop(hwnd);
-                    SetForegroundWindow(hwnd);
-                }
-            }
-        }
-
         pub struct Tray {
             icon: TrayIcon,
             rx: Receiver<Action>,
@@ -301,7 +273,7 @@ mod tray {
                         {
                             // The egui update loop can be paused while the window is hidden, so
                             // restore the native window before waking the UI thread.
-                            show_main_window();
+                            crate::single_instance::focus_existing();
                             let _ = click_tx.send(Action::Show);
                             click_ctx.request_repaint();
                         }
@@ -318,7 +290,7 @@ mod tray {
                         }
                         let action = match ev.id.0.as_str() {
                             "show" => {
-                                show_main_window();
+                                crate::single_instance::focus_existing();
                                 Action::Show
                             }
                             "pause_all" => Action::PauseAll,
@@ -378,6 +350,113 @@ mod tray {
 
     #[cfg(windows)]
     pub use imp::Tray;
+}
+
+// ───────────────────────── Single instance ─────────────────────────
+
+mod single_instance {
+    /// Keeps the single-instance mutex alive for the lifetime of the process.
+    #[cfg(windows)]
+    pub struct Guard {
+        handle: isize,
+    }
+
+    #[cfg(windows)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(handle: isize) -> i32;
+            }
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Guard {
+        /// Returns `None` if another SynoDash instance already owns the mutex.
+        pub fn acquire() -> Option<Self> {
+            use std::os::windows::ffi::OsStrExt;
+            const ERROR_ALREADY_EXISTS: u32 = 183;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+                fn GetLastError() -> u32;
+            }
+            let name: Vec<u16> = std::ffi::OsStr::new("Local\\SynoDashSingleInstance")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+                if handle == 0 {
+                    // Never block startup if the mutex cannot be created.
+                    return Some(Guard { handle: 0 });
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn CloseHandle(handle: isize) -> i32;
+                    }
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Guard { handle })
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub struct Guard;
+
+    #[cfg(not(windows))]
+    impl Guard {
+        pub fn acquire() -> Option<Self> {
+            Some(Guard)
+        }
+    }
+
+    /// Brings the existing SynoDash window back from hidden/tray/minimized state.
+    #[cfg(windows)]
+    pub fn focus_existing() {
+        use std::os::windows::ffi::OsStrExt;
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+        #[link(name = "user32")]
+        extern "system" {
+            fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+            fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+            fn BringWindowToTop(hwnd: isize) -> i32;
+            fn IsIconic(hwnd: isize) -> i32;
+        }
+        let title: Vec<u16> = std::ffi::OsStr::new("SynoDash")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            // A second launch can race with first-time window creation: retry briefly.
+            let mut hwnd = 0isize;
+            for _ in 0..30 {
+                hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                if hwnd != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if hwnd != 0 {
+                let cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                ShowWindow(hwnd, cmd);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn focus_existing() {}
 }
 
 // ───────────────────────── Synology API ─────────────────────────
@@ -649,8 +728,14 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
                 0.0
             };
             let create_secs = num(&det["create_time"]).unwrap_or(0) as i64;
-            let active_secs = (chrono::Utc::now().timestamp() - create_secs).max(0) as f64;
-            let popularity = if ratio > 0.0 && active_secs > 0.0 {
+            let active_secs = if create_secs > 0 {
+                (chrono::Utc::now().timestamp() - create_secs).max(0) as f64
+            } else {
+                0.0
+            };
+            // Download Station only exposes task age, not seeding time: require at
+            // least an hour of age so a fresh upload does not report 9999.00.
+            let popularity = if ratio > 0.0 && active_secs >= 3600.0 {
                 (ratio / (active_secs / 2_592_000.0)).min(9999.0)
             } else {
                 0.0
@@ -3381,31 +3466,8 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
     ui.painter().rect(badge_rect, Rounding::same(10.0), b_fill, b_stroke);
     ui.painter().galley(badge_rect.center() - badge.size() / 2.0, badge, b_text);
 
-    // Fixed columns keep values aligned across rows
-    let col_size_x = left_x + 124.0;
-    let col_speed_x = left_x + 430.0;
-
-    let stats = task_progress_summary(t, done);
-    let size_w = (col_speed_x - 14.0 - col_size_x).max(60.0);
-    let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, size_w);
-    ui.painter().galley(
-        pos2(col_size_x, y2 + 10.0 - sg.size().y / 2.0),
-        sg,
-        p.muted_fg,
-    );
-
-    let speed_txt = match t.status.as_str() {
-        "downloading" => {
-            let mut s = format!("↓ {}/s", fmt_bytes(t.speed_down));
-            if t.speed_up > 0 {
-                s += &format!("   ↑ {}/s", fmt_bytes(t.speed_up));
-            }
-            s
-        }
-        "seeding" => format!("↑ {}/s", fmt_bytes(t.speed_up)),
-        _ => String::new(),
-    };
-
+    // Right-aligned ETA / completion text first, so the remaining space can be
+    // shared dynamically between progress summary and speed without overlap.
     let right_info = if t.status == "downloading" {
         format!(
             "{} {}",
@@ -3425,11 +3487,42 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         ui.painter().galley(pos2(right_x - w, y2 + 10.0 - g.size().y / 2.0), g, p.muted_fg);
         w
     };
-    if !speed_txt.is_empty() {
-        let speed_w = (right_x - eta_w - 14.0 - col_speed_x).max(60.0);
+
+    let speed_txt = match t.status.as_str() {
+        "downloading" => {
+            let mut s = format!("↓ {}/s", fmt_bytes(t.speed_down));
+            if t.speed_up > 0 {
+                s += &format!("   ↑ {}/s", fmt_bytes(t.speed_up));
+            }
+            s
+        }
+        "seeding" => format!("↑ {}/s", fmt_bytes(t.speed_up)),
+        _ => String::new(),
+    };
+
+    let content_x = left_x + 124.0;
+    let avail_w = (right_x - eta_w - 14.0 - content_x).max(0.0);
+    // Only reserve a speed column when there is enough room; on narrow windows the
+    // progress summary gets the full width and the speed is omitted instead of overlapping.
+    let speed_w = if !speed_txt.is_empty() && avail_w >= 360.0 {
+        (avail_w * 0.38).clamp(150.0, 230.0).min((avail_w - 160.0).max(0.0))
+    } else {
+        0.0
+    };
+    let summary_w = if speed_w > 0.0 { avail_w - speed_w - 12.0 } else { avail_w };
+    if summary_w > 30.0 {
+        let stats = task_progress_summary(t, done);
+        let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, summary_w);
+        ui.painter().galley(
+            pos2(content_x, y2 + 10.0 - sg.size().y / 2.0),
+            sg,
+            p.muted_fg,
+        );
+    }
+    if speed_w > 0.0 {
         let sp = ellipsized(ui, &speed_txt, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, speed_w);
         ui.painter().galley(
-            pos2(col_speed_x, y2 + 10.0 - sp.size().y / 2.0),
+            pos2(content_x + summary_w + 12.0, y2 + 10.0 - sp.size().y / 2.0),
             sp,
             p.muted_fg,
         );
@@ -8003,6 +8096,15 @@ fn meter(ui: &mut Ui, p: &Pal, label: &str, frac: f32, right: &str) {
 }
 
 fn main() -> Result<(), eframe::Error> {
+    // Only one SynoDash may run at a time; a second launch restores the existing
+    // window (also from the tray) and exits immediately.
+    let _single_instance = match single_instance::Guard::acquire() {
+        Some(guard) => guard,
+        None => {
+            single_instance::focus_existing();
+            return Ok(());
+        }
+    };
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     #[cfg(target_os = "windows")]
     {
