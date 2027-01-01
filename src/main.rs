@@ -134,6 +134,7 @@ fn save_config(cfg: &Config) {
 }
 
 /// Moves a legacy 2FA device token from config.json into the Windows Credential Manager
+#[cfg(windows)]
 fn migrate_legacy_did(cfg: &Config, did_key: &str) {
     let Ok(raw) = std::fs::read_to_string(config_path()) else {
         return;
@@ -446,6 +447,10 @@ struct Task {
     eta: i64,
     /// Total uploaded bytes
     uploaded: u64,
+    /// Share ratio (uploaded / downloaded; qBittorrent API value when available)
+    ratio: f64,
+    /// Popularity metric: ratio / active months (qBittorrent API value or computed)
+    popularity: f64,
     /// Files contained by the task (torrent contents)
     files: Vec<TaskFile>,
     /// Trackers with the last announce status (BT tasks)
@@ -636,16 +641,32 @@ fn parse_tasks(data: &Value) -> Vec<Task> {
                     });
                 }
             }
+            let downloaded = num(&tr["size_downloaded"]).unwrap_or(0);
+            let uploaded = num(&tr["size_uploaded"]).unwrap_or(0);
+            let ratio = if downloaded > 0 && uploaded > 0 {
+                uploaded as f64 / downloaded as f64
+            } else {
+                0.0
+            };
+            let create_secs = num(&det["create_time"]).unwrap_or(0) as i64;
+            let active_secs = (chrono::Utc::now().timestamp() - create_secs).max(0) as f64;
+            let popularity = if ratio > 0.0 && active_secs > 0.0 {
+                (ratio / (active_secs / 2_592_000.0)).min(9999.0)
+            } else {
+                0.0
+            };
             out.push(Task {
                 id: t["id"].as_str().unwrap_or("").to_string(),
                 title: t["title"].as_str().unwrap_or("").to_string(),
                 status: t["status"].as_str().unwrap_or("").to_string(),
                 kind: t["type"].as_str().unwrap_or("").to_lowercase(),
                 size: num(&t["size"]).unwrap_or(0),
-                downloaded: num(&tr["size_downloaded"]).unwrap_or(0),
+                downloaded,
                 speed_down: num(&tr["speed_download"]).unwrap_or(0),
                 speed_up: num(&tr["speed_upload"]).unwrap_or(0),
-                uploaded: num(&tr["size_uploaded"]).unwrap_or(0),
+                uploaded,
+                ratio,
+                popularity,
                 dest: det["destination"].as_str().unwrap_or("").to_string(),
                 uri: det["uri"].as_str().unwrap_or("").to_string(),
                 username: det["username"].as_str().unwrap_or("").to_string(),
@@ -1303,7 +1324,11 @@ fn qb_status(state: &str) -> &'static str {
     match state {
         "downloading" | "forcedDL" | "metaDL" | "stalledDL" | "checkingDL" | "allocating" => "downloading",
         "uploading" | "forcedUP" | "stalledUP" | "queuedUP" | "checkingUP" => "seeding",
-        "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => "paused",
+        "pausedDL" | "stoppedDL" => "paused",
+        // Completed torrents that were stopped (e.g. qBittorrent stop-on-complete or
+        // a user pause after finishing) are treated like Download Station "finished"
+        // tasks: they count as done and can be (re)started for seeding.
+        "pausedUP" | "stoppedUP" => "finished",
         "error" | "missingFiles" => "error",
         _ => "waiting",
     }
@@ -1520,6 +1545,19 @@ impl QbClient {
                     }
                 }
             }
+            let uploaded = num(&t["uploaded"]).unwrap_or(0);
+            let mut ratio = t["ratio"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+            if ratio <= 0.0 && downloaded > 0 && uploaded > 0 {
+                ratio = uploaded as f64 / downloaded as f64;
+            }
+            let time_active = num(&t["time_active"]).unwrap_or(0) as f64;
+            let mut popularity = t["popularity"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            if popularity <= 0.0 && ratio > 0.0 && time_active > 0.0 {
+                popularity = (ratio / (time_active / 2_592_000.0)).min(9999.0);
+            }
             let save_path = t["save_path"].as_str().unwrap_or("");
             let mut trackers = Vec::new();
             if let Ok(tarr) = self.get_json(&format!("/api/v2/torrents/trackers?hash={}", hash)) {
@@ -1554,7 +1592,9 @@ impl QbClient {
                 downloaded,
                 speed_down: num(&t["dlspeed"]).unwrap_or(0),
                 speed_up: num(&t["upspeed"]).unwrap_or(0),
-                uploaded: num(&t["uploaded"]).unwrap_or(0),
+                uploaded,
+                ratio,
+                popularity,
                 dest: qb_dest_from_save_path(save_path),
                 uri: t["magnet_uri"].as_str().unwrap_or("").to_string(),
                 username: "qBittorrent".into(),
@@ -2437,6 +2477,54 @@ fn task_eta(t: &Task) -> String {
     }
 }
 
+fn fmt_ratio(v: f64) -> String {
+    if v.is_finite() && v >= 0.0 {
+        format!("{:.2}", v.min(9999.0))
+    } else {
+        "–".into()
+    }
+}
+
+/// Compact progress summary shown on the collapsed task row:
+/// "1.2 GB / 4.0 GB · 2.8 GB left" while active, total size only when done.
+fn task_progress_summary(t: &Task, done: bool) -> String {
+    if t.size == 0 {
+        if t.downloaded > 0 {
+            fmt_bytes(t.downloaded)
+        } else {
+            "–".into()
+        }
+    } else if done {
+        fmt_bytes(t.size)
+    } else {
+        let remaining = t.size.saturating_sub(t.downloaded);
+        trf!(
+            "{} / {} · {} hátra",
+            "{} / {} · {} left",
+            fmt_bytes(t.downloaded),
+            fmt_bytes(t.size),
+            fmt_bytes(remaining)
+        )
+    }
+}
+
+/// Popularity, ratio and uploaded amount shown on the collapsed row for torrents.
+fn task_stats_summary(t: &Task) -> String {
+    if t.kind == "bt" {
+        trf!(
+            "Népszerűség: {} · Arány: {} · Feltöltve: {}",
+            "Popularity: {} · Ratio: {} · Uploaded: {}",
+            fmt_ratio(t.popularity),
+            fmt_ratio(t.ratio),
+            fmt_bytes(t.uploaded)
+        )
+    } else if t.uploaded > 0 {
+        trf!("Feltöltve: {}", "Uploaded: {}", fmt_bytes(t.uploaded))
+    } else {
+        String::new()
+    }
+}
+
 fn status_hu(s: &str) -> &str {
     match s {
         "waiting" => tr!("Várakozik", "Waiting"),
@@ -2560,6 +2648,64 @@ fn resolve_folder(base: &str, default_host: &str, dest: &str) -> Result<String, 
 
 fn task_is_done_status(s: &str) -> bool {
     matches!(s, "finished" | "seeding")
+}
+
+fn selection_matches(selected: &HashSet<String>, ids: &[String]) -> bool {
+    !ids.is_empty() && selected.len() == ids.len() && ids.iter().all(|id| selected.contains(id))
+}
+
+/// Selection presets (Finished / Unfinished / All) are toggles: clicking the
+/// exact active preset again clears the selection; clicking another preset
+/// replaces the selection with that preset's visible tasks.
+fn toggle_selection_preset(selected: &mut HashSet<String>, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    if selection_matches(selected, ids) {
+        selected.clear();
+        return;
+    }
+    selected.clear();
+    selected.extend(ids.iter().cloned());
+}
+
+fn task_source_prefix(source: TaskSource) -> &'static str {
+    match source {
+        TaskSource::DownloadStation => "ds",
+        TaskSource::QBittorrent => "qb",
+    }
+}
+
+/// Shared metrics key contract between Event::Tasks (writer) and the expanded
+/// task detail chart (reader).
+fn task_series_key(source: TaskSource, id: &str, direction: &str) -> String {
+    format!("t:{}:{}:{}", task_source_prefix(source), id, direction)
+}
+
+/// Torrents that just finished downloading and should start seeding automatically.
+/// Only transitions from an active download state are handled, so manual pauses
+/// and tasks marked finished after an error are not overridden.
+fn auto_seed_targets(
+    tasks: &[Task],
+    prev_status: &HashMap<String, String>,
+    attempted: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in tasks {
+        if t.kind != "bt" || attempted.contains(&t.id) || t.status != "finished" {
+            continue;
+        }
+        let Some(prev) = prev_status.get(&t.id) else {
+            continue;
+        };
+        if matches!(
+            prev.as_str(),
+            "downloading" | "finishing" | "hash_checking" | "waiting"
+        ) {
+            out.push(t.id.clone());
+        }
+    }
+    out
 }
 
 fn notify_download_done(title: &str) {
@@ -3237,14 +3383,9 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
 
     // Fixed columns keep values aligned across rows
     let col_size_x = left_x + 124.0;
-    let col_speed_x = left_x + 300.0;
+    let col_speed_x = left_x + 430.0;
 
-    let size_txt = if t.size > 0 { fmt_bytes(t.size) } else { "–".to_string() };
-    let stats = if done {
-        size_txt
-    } else {
-        format!("{} / {}", fmt_bytes(t.downloaded), size_txt)
-    };
+    let stats = task_progress_summary(t, done);
     let size_w = (col_speed_x - 14.0 - col_size_x).max(60.0);
     let sg = ellipsized(ui, &stats, FontId::new(12.5, FontFamily::Proportional), p.muted_fg, size_w);
     ui.painter().galley(
@@ -3326,11 +3467,21 @@ fn task_row(ui: &mut Ui, p: &Pal, t: &Task, last: bool, expanded: bool, selected
         p.muted_fg,
     );
 
-    // Added date on its own line, aligned with the title
+    // Bottom line: added date on the left, torrent stats on the right
     let added_txt = trf!("Hozzáadva: {}", "Added: {}", fmt_ts(t.create_time));
     let y4 = y3 + 20.0;
     let ag = ellipsized(ui, &added_txt, FontId::new(12.0, FontFamily::Proportional), p.muted_fg, right_x - left_x);
+    let added_w = ag.size().x;
     ui.painter().galley(pos2(left_x, y4), ag, p.muted_fg);
+    let stats_txt = task_stats_summary(t);
+    if !stats_txt.is_empty() {
+        let max_w = (right_x - left_x - added_w - 18.0).max(0.0);
+        if max_w > 60.0 {
+            let st = ellipsized(ui, &stats_txt, FontId::new(12.0, FontFamily::Proportional), p.muted_fg, max_w);
+            let st_w = st.size().x;
+            ui.painter().galley(pos2(right_x - st_w, y4), st, p.muted_fg);
+        }
+    }
 
     // Action buttons
     if icon_button_at(ui, p, slot(0), id("pause"), Icon::Pause, tr!("Szüneteltetés", "Pause"), can_pause(&t.status), false) {
@@ -3698,7 +3849,13 @@ fn task_detail(ui: &mut Ui, p: &Pal, t: &Task) -> Option<usize> {
     if t.uploaded > 0 || matches!(t.status.as_str(), "seeding" | "finished") {
         task_detail_row(ui, p, tr!("Feltöltve", "Uploaded"), &fmt_bytes(t.uploaded));
     }
-    task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
+    if t.kind == "bt" {
+        task_detail_row(ui, p, tr!("Népszerűség", "Popularity"), &fmt_ratio(t.popularity));
+        task_detail_row(ui, p, tr!("Arány", "Ratio"), &fmt_ratio(t.ratio));
+    }
+    if !task_is_done_status(&t.status) {
+        task_detail_row(ui, p, tr!("Becsült várakozási idő", "Estimated time left"), &task_eta(t));
+    }
     if t.status == "error" || !t.error_detail.is_empty() {
         task_detail_row(ui, p, tr!("Hiba oka", "Error reason"), &error_detail_text(&t.error_detail));
         if t.status == "error" && (t.error_detail == "file_not_exist" || (t.size > 0 && t.downloaded >= t.size)) {
@@ -4029,6 +4186,8 @@ struct App {
     tasks: Vec<Task>,
     /// Multi-selected task IDs for batch actions
     selected: HashSet<String>,
+    /// Torrent IDs for which automatic seeding was already requested this session
+    auto_seed_attempted: HashSet<String>,
     /// Delete awaiting confirmation
     confirm_delete: Option<DeleteReq>,
     /// Graphical destination folder picker modal
@@ -4138,6 +4297,7 @@ impl App {
             dest: cfg_dest,
             tasks: Vec::new(),
             selected: HashSet::new(),
+            auto_seed_attempted: HashSet::new(),
             confirm_delete: None,
             folder_picker: None,
             edit_dest: None,
@@ -4162,6 +4322,7 @@ impl App {
             quitting: false,
             last_metrics_save: Instant::now(),
         };
+        #[cfg(windows)]
         migrate_legacy_did(&app.cfg, &app.did_key());
         if !app.qb_url.trim().is_empty() && !app.qb_user.trim().is_empty() {
             if let Some(pw) = secret::load(&app.qb_secret_key()) {
@@ -4278,6 +4439,7 @@ impl App {
                     self.connecting = false;
                     self.tasks.clear();
                     self.selected.clear();
+                    self.auto_seed_attempted.clear();
                     self.confirm_delete = None;
                     self.folder_picker = None;
                     self.edit_dest = None;
@@ -4300,16 +4462,16 @@ impl App {
                     self.info(tr!("Kijelentkezve.", "Signed out."));
                 }
                 Event::Tasks(t) => {
+                    let prev_status: HashMap<String, String> = self
+                        .tasks
+                        .iter()
+                        .map(|x| (x.id.clone(), x.status.clone()))
+                        .collect();
                     // Notify only on transitions to a finished/seeding state after an initial load
                     let notify_titles: Vec<String> = if self.tasks_loaded {
-                        let old: HashMap<&str, &str> = self
-                            .tasks
-                            .iter()
-                            .map(|x| (x.id.as_str(), x.status.as_str()))
-                            .collect();
                         t.iter()
                             .filter_map(|x| {
-                                let prev = old.get(x.id.as_str())?;
+                                let prev = prev_status.get(&x.id)?;
                                 (!task_is_done_status(prev) && task_is_done_status(&x.status))
                                     .then(|| x.title.clone())
                             })
@@ -4317,28 +4479,42 @@ impl App {
                     } else {
                         Vec::new()
                     };
-                    self.metrics.begin();
-                    let stat_prefix = match self.task_source {
-                        TaskSource::DownloadStation => "ds",
-                        TaskSource::QBittorrent => "qb",
+                    let auto_seed = if self.tasks_loaded {
+                        auto_seed_targets(&t, &prev_status, &self.auto_seed_attempted)
+                    } else {
+                        Vec::new()
                     };
+                    self.metrics.begin();
+                    let stat_prefix = task_source_prefix(self.task_source);
                     let (mut down, mut up) = (0.0f32, 0.0f32);
                     for x in &t {
                         down += x.speed_down as f32;
                         up += x.speed_up as f32;
                         if matches!(x.status.as_str(), "downloading" | "seeding") {
-                            self.metrics.put(&format!("t:{}:{}:down", stat_prefix, x.id), x.speed_down as f32);
-                            self.metrics.put(&format!("t:{}:{}:up", stat_prefix, x.id), x.speed_up as f32);
+                            self.metrics.put(&task_series_key(self.task_source, &x.id, "down"), x.speed_down as f32);
+                            self.metrics.put(&task_series_key(self.task_source, &x.id, "up"), x.speed_up as f32);
                         }
                     }
                     self.metrics.put(&format!("dl:{}:down", stat_prefix), down);
                     self.metrics.put(&format!("dl:{}:up", stat_prefix), up);
                     let live: HashSet<String> = t.iter().map(|x| x.id.clone()).collect();
                     self.selected.retain(|id| live.contains(id));
+                    self.auto_seed_attempted.retain(|id| live.contains(id));
+                    for id in &auto_seed {
+                        self.auto_seed_attempted.insert(id.clone());
+                    }
                     self.tasks = t;
                     self.tasks_loaded = true;
                     for title in notify_titles {
                         notify_download_done(&title);
+                    }
+                    if !auto_seed.is_empty() {
+                        self.info(trf!(
+                            "Automatikus seedelés indítása ({} torrent)…",
+                            "Starting seeding automatically ({} torrent(s))…",
+                            auto_seed.len()
+                        ));
+                        let _ = self.tx.send(Cmd::Resume(auto_seed));
                     }
                 }
                 Event::Info(s) => self.info(s),
@@ -5331,6 +5507,7 @@ impl App {
                         self.task_source = src;
                         self.tasks.clear();
                         self.selected.clear();
+                        self.auto_seed_attempted.clear();
                         self.expanded.clear();
                         self.exp_tasks.clear();
                         self.tasks_loaded = false;
@@ -5635,10 +5812,8 @@ impl App {
         let mut edit_dest_req: Option<EditDestReq> = None;
         let mut complete_ids: Vec<String> = Vec::new();
         let mut delete_keep_req: Option<DeleteReq> = None;
-        let mut select_finished = false;
-        let mut select_unfinished = false;
-        let mut select_all = false;
         let mut toggle_select_all = false;
+        let mut select_preset: Option<Vec<String>> = None;
         let mut new_filter: Option<TaskFilter> = None;
         let all_selected = !shown.is_empty() && shown.iter().all(|t| self.selected.contains(&t.id));
         let any_finished = shown.iter().any(|t| task_is_done_status(&t.status));
@@ -5757,7 +5932,21 @@ impl App {
                 ui.add_space(1.0);
             }
 
-            if !tasks.is_empty() && self.selected.is_empty() {
+            if !tasks.is_empty() {
+                let finished_ids: Vec<String> = shown
+                    .iter()
+                    .filter(|t| task_is_done_status(&t.status))
+                    .map(|t| t.id.clone())
+                    .collect();
+                let unfinished_ids: Vec<String> = shown
+                    .iter()
+                    .filter(|t| !task_is_done_status(&t.status))
+                    .map(|t| t.id.clone())
+                    .collect();
+                let all_ids: Vec<String> = shown.iter().map(|t| t.id.clone()).collect();
+                let finished_active = selection_matches(&self.selected, &finished_ids);
+                let unfinished_active = selection_matches(&self.selected, &unfinished_ids);
+                let all_active = selection_matches(&self.selected, &all_ids);
                 Frame::none().inner_margin(Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -5767,23 +5956,36 @@ impl App {
                             FontId::new(13.0, FontFamily::Proportional),
                             p.muted_fg,
                         );
-                        if button(ui, p, tr!("Kész", "Finished"), Variant::Ghost, any_finished, false)
-                            .on_hover_text(tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads"))
+                        let preset_variant = |active: bool| if active { Variant::Primary } else { Variant::Ghost };
+                        if button(ui, p, tr!("Kész", "Finished"), preset_variant(finished_active), any_finished, false)
+                            .on_hover_text(if finished_active {
+                                tr!("A kijelölés törlése (kattints újra)", "Clear the selection (click again)")
+                            } else {
+                                tr!("Az összes látható befejezett letöltés kijelölése", "Select all visible finished downloads")
+                            })
                             .clicked()
                         {
-                            select_finished = true;
+                            select_preset = Some(finished_ids.clone());
                         }
-                        if button(ui, p, tr!("Nem kész", "Unfinished"), Variant::Ghost, any_unfinished, false)
-                            .on_hover_text(tr!("Az összes látható, még nem befejezett letöltés kijelölése", "Select all visible unfinished downloads"))
+                        if button(ui, p, tr!("Nem kész", "Unfinished"), preset_variant(unfinished_active), any_unfinished, false)
+                            .on_hover_text(if unfinished_active {
+                                tr!("A kijelölés törlése (kattints újra)", "Clear the selection (click again)")
+                            } else {
+                                tr!("Az összes látható, még nem befejezett letöltés kijelölése", "Select all visible unfinished downloads")
+                            })
                             .clicked()
                         {
-                            select_unfinished = true;
+                            select_preset = Some(unfinished_ids.clone());
                         }
-                        if button(ui, p, tr!("Mind", "All"), Variant::Ghost, !shown.is_empty(), false)
-                            .on_hover_text(tr!("Az összes látható letöltés kijelölése", "Select all visible downloads"))
+                        if button(ui, p, tr!("Mind", "All"), preset_variant(all_active), !shown.is_empty(), false)
+                            .on_hover_text(if all_active {
+                                tr!("A kijelölés törlése (kattints újra)", "Clear the selection (click again)")
+                            } else {
+                                tr!("Az összes látható letöltés kijelölése", "Select all visible downloads")
+                            })
                             .clicked()
                         {
-                            select_all = true;
+                            select_preset = Some(all_ids.clone());
                         }
                     });
                 });
@@ -5802,6 +6004,9 @@ impl App {
                     } else if tasks.is_empty() {
                         ui.label(RichText::new(tr!("Még nincs letöltés", "No downloads yet")).font(bold(14.0)).color(p.fg));
                         ui.label(muted(p, tr!("Adj hozzá egy linket vagy magnetet fent, és itt fog megjelenni.", "Add a link or magnet above and it will show up here.")));
+                    } else if q.is_empty() {
+                        ui.label(RichText::new(tr!("Nincs találat", "No results")).font(bold(14.0)).color(p.fg));
+                        ui.label(muted(p, tr!("A kiválasztott szűrőnek egyetlen letöltés sem felel meg.", "No download matches the selected filter.")));
                     } else {
                         ui.label(RichText::new(tr!("Nincs találat", "No results")).font(bold(14.0)).color(p.fg));
                         ui.label(muted(p, tr!("Egy letöltés neve sem tartalmazza a keresett szöveget.", "No download name contains the search text.")));
@@ -5873,8 +6078,8 @@ impl App {
                                 let ch = Chart::new(
                                     tr!("Sebesség", "Speed"),
                                     vec![
-                                        cs(tr!("Letöltés", "Download"), format!("t:{}:down", t.id), p.ok),
-                                        cs(tr!("Feltöltés", "Upload"), format!("t:{}:up", t.id), pal_color(2)),
+                                        cs(tr!("Letöltés", "Download"), task_series_key(self.task_source, &t.id, "down"), p.ok),
+                                        cs(tr!("Feltöltés", "Upload"), task_series_key(self.task_source, &t.id, "up"), pal_color(2)),
                                     ],
                                     f_rate,
                                 )
@@ -5925,29 +6130,13 @@ impl App {
             let ids: Vec<String> = tasks.iter().filter(|t| can_resume(&t.status)).map(|t| t.id.clone()).collect();
             let _ = self.tx.send(Cmd::Resume(ids));
         }
-        if select_finished {
-            for t in &shown {
-                if task_is_done_status(&t.status) {
-                    self.selected.insert(t.id.clone());
-                }
-            }
-        }
-        if select_unfinished {
-            for t in &shown {
-                if !task_is_done_status(&t.status) {
-                    self.selected.insert(t.id.clone());
-                }
-            }
+        if let Some(ids) = select_preset {
+            toggle_selection_preset(&mut self.selected, &ids);
         }
         if let Some(f) = new_filter {
             if self.task_filter != f {
                 self.task_filter = f;
                 self.selected.clear();
-            }
-        }
-        if select_all {
-            for t in &shown {
-                self.selected.insert(t.id.clone());
             }
         }
         if toggle_select_all {
@@ -7915,6 +8104,9 @@ mod tests {
         assert_eq!(t.speed_down, 100);
         assert_eq!(t.speed_up, 50);
         assert_eq!(t.uploaded, 200);
+        assert!((t.ratio - 0.2).abs() < 1e-9);
+        assert_eq!(fmt_ratio(t.ratio), "0.20");
+        assert_eq!(fmt_ratio(-1.0), "–");
         assert_eq!(t.dest, "MYNAS/FILMEK");
         assert_eq!(t.uri, "https://example.test/movie.torrent");
         assert_eq!(t.username, "demo");
@@ -8030,6 +8222,8 @@ mod tests {
             completed_time: 1781000600,
             eta: -1,
             uploaded: 500,
+            ratio: 0.75,
+            popularity: 1.5,
             files: vec![
                 TaskFile { filename: "movie.mkv".into(), size: 123456, downloaded: 123456 },
                 TaskFile { filename: "sample.txt".into(), size: 100, downloaded: 0 },
@@ -8177,7 +8371,9 @@ mod tests {
         assert_eq!(qb_dest_from_save_path("/volume1/homes/user/Downloads"), "homes/user/Downloads");
         assert_eq!(qb_dest_from_save_path("/volume1"), "");
         assert_eq!(qb_status("stalledUP"), "seeding");
-        assert_eq!(qb_status("pausedUP"), "paused");
+        assert_eq!(qb_status("pausedUP"), "finished");
+        assert_eq!(qb_status("stoppedUP"), "finished");
+        assert_eq!(qb_status("pausedDL"), "paused");
         assert_eq!(qb_status("downloading"), "downloading");
         assert_eq!(qb_status("queuedDL"), "waiting");
         assert_eq!(qb_status("missingFiles"), "error");
@@ -8242,6 +8438,9 @@ mod tests {
         assert_eq!(tasks[0].kind, "bt");
         assert_eq!(tasks[0].downloaded, 1000);
         assert_eq!(tasks[0].dest, "video/movies");
+        assert_eq!(tasks[0].uploaded, 500);
+        assert!((tasks[0].ratio - 0.5).abs() < 1e-9);
+        assert!((tasks[0].popularity - 0.0).abs() < 1e-9);
         assert_eq!(tasks[0].files.len(), 1);
         assert_eq!(tasks[0].files[0].filename, "Movie (2020)/movie.mkv");
         assert_eq!(tasks[0].trackers.len(), 1);
@@ -8417,6 +8616,123 @@ mod tests {
         println!("popup height: old {} px, new {} px", old, new);
         assert!(new < 150.0, "the new popup is too tall: {}", new);
         assert!(old > 300.0, "could not reproduce the bug: {}", old);
+    }
+
+    #[test]
+    fn selection_presets_toggle_on_second_click() {
+        let mut sel = HashSet::new();
+        let finished = vec!["b".to_string()];
+        let unfinished = vec!["a".to_string()];
+        let all = vec!["a".to_string(), "b".to_string()];
+        toggle_selection_preset(&mut sel, &finished);
+        assert!(selection_matches(&sel, &finished));
+        assert!(!selection_matches(&sel, &all));
+        toggle_selection_preset(&mut sel, &finished);
+        assert!(sel.is_empty(), "second click on the active preset must clear the selection");
+        toggle_selection_preset(&mut sel, &finished);
+        toggle_selection_preset(&mut sel, &unfinished);
+        assert!(selection_matches(&sel, &unfinished));
+        toggle_selection_preset(&mut sel, &all);
+        assert!(selection_matches(&sel, &all));
+        toggle_selection_preset(&mut sel, &all);
+        assert!(sel.is_empty());
+        toggle_selection_preset(&mut sel, &[]);
+        assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn auto_seed_only_after_active_download_transition() {
+        let task = |id: &str, status: &str, kind: &str| Task {
+            id: id.into(),
+            title: id.into(),
+            status: status.into(),
+            size: 100,
+            downloaded: 100,
+            speed_down: 0,
+            speed_up: 0,
+            dest: String::new(),
+            kind: kind.into(),
+            uri: String::new(),
+            username: String::new(),
+            create_time: 0,
+            completed_time: 0,
+            eta: -1,
+            uploaded: 0,
+            ratio: 0.0,
+            popularity: 0.0,
+            files: vec![],
+            trackers: vec![],
+            error_detail: String::new(),
+        };
+        let attempts = HashSet::new();
+        let prev: HashMap<String, String> = [
+            ("a", "downloading"),
+            ("b", "seeding"),
+            ("c", "error"),
+            ("d", "downloading"),
+            ("q", "waiting"),
+        ]
+        .into_iter()
+        .map(|(id, st)| (id.to_string(), st.to_string()))
+        .collect();
+        let tasks = vec![
+            task("a", "finished", "bt"),
+            task("b", "finished", "bt"),
+            task("c", "finished", "bt"),
+            task("d", "finished", "http"),
+            task("q", "finished", "bt"),
+            task("new", "finished", "bt"),
+        ];
+        assert_eq!(
+            auto_seed_targets(&tasks, &prev, &attempts),
+            vec!["a".to_string(), "q".to_string()]
+        );
+        let mut attempted = attempts;
+        attempted.insert("a".into());
+        attempted.insert("q".into());
+        assert!(auto_seed_targets(&tasks, &prev, &attempted).is_empty());
+    }
+
+    #[test]
+    fn task_series_key_matches_metrics_contract() {
+        assert_eq!(task_series_key(TaskSource::DownloadStation, "dbid_1", "down"), "t:ds:dbid_1:down");
+        assert_eq!(task_series_key(TaskSource::QBittorrent, "abc", "up"), "t:qb:abc:up");
+    }
+
+    #[test]
+    fn task_progress_summary_hides_remaining_when_done() {
+        let t = Task {
+            id: "x".into(),
+            title: "x".into(),
+            status: "downloading".into(),
+            size: 4 * 1024 * 1024 * 1024,
+            downloaded: 1288490188,
+            speed_down: 0,
+            speed_up: 0,
+            dest: String::new(),
+            kind: "bt".into(),
+            uri: String::new(),
+            username: String::new(),
+            create_time: 0,
+            completed_time: 0,
+            eta: -1,
+            uploaded: 512 * 1024 * 1024,
+            ratio: 0.42,
+            popularity: 0.8,
+            files: vec![],
+            trackers: vec![],
+            error_detail: String::new(),
+        };
+        let active = task_progress_summary(&t, false);
+        assert!(active.contains('/'), "progress summary: {}", active);
+        assert!(active.contains("hátra") || active.contains("left"), "progress summary: {}", active);
+        assert!(active.contains("1.2 GB") && active.contains("4.0 GB"), "progress summary: {}", active);
+        let done = task_progress_summary(&t, true);
+        assert_eq!(done, "4.0 GB");
+        assert!(!done.contains("hátra") && !done.contains("left"));
+        assert!(task_stats_summary(&t).contains("0.42"));
+        assert!(task_stats_summary(&t).contains("0.80"));
+        assert!(task_stats_summary(&t).contains("512.0 MB"));
     }
 
     #[test]

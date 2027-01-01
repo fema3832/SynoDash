@@ -18,7 +18,7 @@
 - Torrent file upload uses `SYNO.DownloadStation2.Task` v2 on `entry.cgi` (multipart, file part named `torrent`); old v1 API is fallback.
 - File Station folder browsing uses `SYNO.FileStation.List` v2 on `entry.cgi`.
 - Changing DS task destination tries `SYNO.DownloadStation.Task` `edit` with version 3, then 2, then 1.
-- qBittorrent 5.3 Web API 2.16: `login` sets cookie `QBT_SID_<port>` (store full `name=value` pair); `torrents/add` uses `seedMode=true` instead of removed `skip_checking`; `torrents/setLocation` for batch move; states `stalledUP` etc mapped in `qb_status` (stalledUP→seeding, stalledDL→downloading, stopped*/paused*→paused).
+- qBittorrent 5.3 Web API 2.16: `login` sets cookie `QBT_SID_<port>` (store full `name=value` pair); `torrents/add` sends `autoTMM=false` with optional `savepath`; `torrents/setLocation` for batch move; states mapped in `qb_status` (`stalledUP`/`uploading`→seeding, `stalledDL`/`downloading`→downloading, `pausedDL`/`stoppedDL`→paused, `pausedUP`/`stoppedUP`→finished).
 - Do not use `ctx.request_repaint_after` in this egui 0.27 setup for timers; a 1 s tick thread wakes the UI instead.
 - Release artifact names in `README.md`, workflow and release body must stay in sync.
 - Homelab/infrastructure details (NAS/Debian/Proxmox, auto subdomain sync, credentials locations) are kept outside this repo. Do not add NAS-specific paths/secrets or `docker/` configs back into SynoDash.
@@ -36,6 +36,11 @@
 - Tray fix: "Kilépés/Quit" exits directly (previously hidden viewport never processed the queued action); "Show" uses native Win32 `ShowWindow`/`BringWindowToTop`/`SetForegroundWindow` from the tray thread then wakes egui. Tests 16/16 pass; release build/relaunch done.
 - 2026-12-27 (deployment side, no SynoDash code change): qBittorrent WebUI can be exposed behind a reverse proxy; keep credentials in Windows Credential Manager; container hardening (`no-new-privileges`, `cap_drop: ALL`, narrowed volumes, memory limit) is recommended.
 - README updated for features (filtering, sorting, per-client stats, added/ETA/completed in rows). Local homelab files are kept outside this repo.
+
+## Done (2027-01-01)
+- Auto-seeding: finished torrents (Download Station `finished`, qBittorrent `pausedUP`/`stoppedUP` mapped to `finished`) automatically start seeding once per session when they transition from an active download state; manual pauses and error-marked tasks are not overridden. Fixed expanded task speed chart keys (`t:<client>:<id>:down/up`) via shared `task_series_key` helper + test.
+- `Kijelölés:` row stays visible while tasks are selected; `Kész` / `Nem kész` / `Mind` presets toggle: clicking the exact active preset again clears the selection (`toggle_selection_preset` + `selection_matches` + test).
+- Task row metrics: progress summary (`1.2 GB / 4.0 GB · 2.8 GB left` while active, total size when done), popularity, ratio, uploaded amount on the collapsed row; ETA hidden for done tasks in row and detail; qBittorrent `ratio`/`popularity` parsed (with fallbacks), Download Station ratio computed and popularity from ratio/active time; tests for formatting/status mapping.
 
 ## Next steps
 - Verify GitHub Actions Windows/Linux/macOS build on next release.
